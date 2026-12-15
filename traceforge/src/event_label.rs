@@ -1163,15 +1163,38 @@ pub(crate) struct Choice {
     label: EventLabel,
     range: RangeInclusive<usize>,
     result: usize,
+    maximal: usize,
+    /// Untried values. A `Vec` with a deterministic order (ascending at
+    /// creation, then changed only by `take_available`), so that the seeded
+    /// rng picks the same values in every run.
+    available: Vec<usize>,
 }
 
 impl Choice {
-    pub(crate) fn new(pos: Event, range: &mut RangeInclusive<usize>) -> Self {
-        let start = range.start();
+    pub(crate) fn new(pos: Event, range: &mut RangeInclusive<usize>, init_value: usize) -> Self {
+        assert!(range.contains(&init_value), "Initial value must be within range");
+        let available = range.clone().filter(|&val| val != init_value).collect();
         Self {
             label: EventLabel::new(pos),
             range: range.clone(),
-            result: *start,
+            result: init_value,
+            maximal: init_value,
+            available,
+        }
+    }
+
+    /// Builds a label only for checking a replayed choice against the label
+    /// stored in the graph (`compare_for_replay` compares only the range). Its
+    /// `result`, `maximal` and `available` are placeholders, so it must never
+    /// be stored in the graph: the stored label holds the exploration state.
+    pub(crate) fn for_replay(pos: Event, range: RangeInclusive<usize>) -> Self {
+        let start = *range.start();
+        Self {
+            label: EventLabel::new(pos),
+            range,
+            result: start,
+            maximal: start,
+            available: Vec::new(),
         }
     }
 
@@ -1186,6 +1209,32 @@ impl Choice {
     pub(crate) fn set_result(&mut self, result: usize) {
         assert!(self.range.contains(&result));
         self.result = result
+    }
+
+    pub(crate) fn maximal(&self) -> usize {
+        self.maximal
+    }
+
+    pub(crate) fn available(&self) -> &[usize] {
+        &self.available
+    }
+
+    /// Removes and returns the untried value at `idx`, in O(1): the last
+    /// untried value takes its place. Picking `idx` uniformly at random each
+    /// time explores the values in a uniformly random order (a Fisher-Yates
+    /// shuffle, one step per call).
+    pub(crate) fn take_available(&mut self, idx: usize) -> usize {
+        self.available.swap_remove(idx)
+    }
+
+    /// Replaces the untried values. Used by parallel exploration to split the
+    /// untried values of one choice across copies of a graph.
+    pub(crate) fn set_available(&mut self, available: Vec<usize>) {
+        assert!(
+            available.iter().all(|v| self.range.contains(v)),
+            "available values must be within range"
+        );
+        self.available = available;
     }
 }
 

@@ -1,5 +1,5 @@
 use traceforge::*;
-use traceforge::{channel, thread, Config};
+use traceforge::{channel, thread, Config, Nondet};
 use std::collections::HashMap;
 
 fn program() {
@@ -82,6 +82,84 @@ fn parallel_revisit_queue_rayon_named_nondet_two_threads_both_predetermined() {
             stats.block
         );
     }
+}
+
+/// Only nondet choices over ranges, so there are no backward revisits: work
+/// can only be shared by splitting the untried values of choices.
+fn choices_only_program() {
+    let h = thread::spawn(|| {
+        let a = (0..=3usize).nondet();
+        let _b = (0..=a).nondet(); // range depends on an earlier choice
+    });
+    let _c = (0..=4usize).nondet();
+    let _d = (2..5usize).nondet();
+    h.join().unwrap();
+}
+
+/// Nondet choices mixed with messages, so that splitting choice values
+/// interacts with backward revisits and saved states.
+fn choices_and_messages_program() {
+    let (tx, rx) = channel::Builder::<usize>::new().build();
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let v = (0..=2usize).nondet();
+                tx.send_msg(v);
+                if v > 0 {
+                    tx.send_msg((0..v).nondet());
+                }
+            })
+        })
+        .collect();
+    let a = rx.recv_msg_block();
+    let _ = (0..=a).nondet();
+    for h in handles {
+        h.join().unwrap();
+    }
+}
+
+/// Checks that parallel exploration with split_revisits_across_workers
+/// explores exactly the executions of sequential exploration, i.e. splitting
+/// choice values neither loses nor duplicates executions. Uses a warmup of 1
+/// and short intervals so that splits happen as often as possible.
+fn assert_split_matches_sequential(program: fn()) {
+    let sequential = verify(Config::builder().build(), program);
+    for policy in [SchedulePolicy::LTR, SchedulePolicy::Arbitrary] {
+        for _ in 0..20 {
+            let stats = verify(
+                Config::builder()
+                    .with_policy(policy)
+                    .with_partitioned_parallelization(true)
+                    .with_partitioned_branching(BranchingStrategy::RevisitQueueRayon)
+                    .with_partitioned_num_threads(4)
+                    .with_warmup(1)
+                    .with_iterations_until_split(2)
+                    .with_split_revisits_across_workers(true)
+                    .build(),
+                program,
+            );
+            assert_eq!(
+                (stats.execs, stats.block),
+                (sequential.execs, sequential.block),
+                "(execs, block) differ from sequential exploration with {:?}",
+                policy
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_split_choice_values_choices_only() {
+    let sequential = verify(Config::builder().build(), choices_only_program);
+    // (1 + 2 + 3 + 4) values for the spawned thread, 5 * 3 for the main thread
+    assert_eq!(sequential.execs, 10 * 15);
+    assert_split_matches_sequential(choices_only_program);
+}
+
+#[test]
+fn parallel_split_choice_values_with_messages() {
+    assert_split_matches_sequential(choices_and_messages_program);
 }
 
 #[test]

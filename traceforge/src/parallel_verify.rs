@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use crate::event_label::LabelEnum;
 use crate::exec_graph::ExecutionGraph;
 use crate::must::Must;
 use crate::revisit::RevisitEnum;
@@ -177,9 +178,14 @@ fn handle_worker_panic(
 ///    initial exploration of `iterations_until_split` executions.
 /// 3. After the initial exploration, backward revisits produce saved states
 ///    (graph snapshots + revisit queues). These are drained and distributed
-///    as rayon tasks — each task gets a batch of work items.
+///    as rayon tasks — each task gets a batch of work items. With
+///    `split_revisits_across_workers`, the untried values of a nondet choice
+///    in the current state are also split into work items (see
+///    `split_current_choice_values`).
 /// 4. Each rayon task loads its batch, explores for `interval` executions,
-///    then drains its own saved states and spawns new rayon tasks for them.
+///    then drains its own saved states (and, with
+///    `split_revisits_across_workers`, splits a choice of its current state)
+///    and spawns new rayon tasks for them.
 ///    This creates a recursive work-stealing pattern where rayon handles
 ///    load balancing automatically.
 /// 5. The root worker also continues exploring its own local state in a loop,
@@ -213,12 +219,14 @@ where
     println!(
         "\n=== RAYON PARALLEL EXPLORATION ===\n\
          Pool size: {}, Branching: {:?}, \
-         Warmup: {}, IterationsUntilSplit: {}, BatchSize: {}",
+         Warmup: {}, IterationsUntilSplit: {}, BatchSize: {}\n\
+         SplitRevisits: {}",
         actual_pool_size,
         conf.partitioned_branching,
         conf.warmup,
         conf.iterations_until_split,
         conf.state_batch_size,
+        conf.split_revisits_across_workers,
     );
 
     let results = Arc::new(Mutex::new(Vec::new()));
@@ -315,6 +323,13 @@ struct RayonQueueMetrics {
     /// first exploration. Cloned into each rayon task so that `named_nondet`
     /// produces consistent thread indices across all workers.
     frozen_map: Mutex<FrozenMap>,
+    /// Size of the rayon pool.
+    num_workers: usize,
+    /// Number of spawned tasks that have not started running yet. Only
+    /// maintained with `split_revisits_across_workers`, where it decides how
+    /// many shares a choice is split into. Accessed with relaxed ordering: it
+    /// is a heuristic, and stale reads only make a split a bit early or late.
+    pending_tasks: AtomicUsize,
 }
 
 /// Orchestrates the root worker and initial task spawning.
@@ -341,6 +356,8 @@ fn explore_workers_revisit_queue_rayon<'scope, F>(
     let metrics = Arc::new(RayonQueueMetrics {
         total_spawned: AtomicUsize::new(0),
         frozen_map: Mutex::new(None),
+        num_workers,
+        pending_tasks: AtomicUsize::new(0),
     });
 
     let must = Rc::new(RefCell::new(Must::new((*conf).clone(), false)));
@@ -390,10 +407,10 @@ fn explore_workers_revisit_queue_rayon<'scope, F>(
 
         // --- Phase 2: Distribute initial work items ---
 
-        // drain_saved_states() returns (graph, rqueue) pairs from backward revisits.
+        // Saved states (from backward revisits) and, with
+        // split_revisits_across_workers, shares of a choice's untried values.
         // These are the branching points that need to be explored in parallel.
-        let saved = must.borrow_mut().drain_saved_states();
-        let items = filter_nonempty_work_items(saved);
+        let items = take_surplus_work(&must, &conf, &metrics);
         let total_revisits: usize = items
             .iter()
             .map(|(_, rq)| rq.values().map(|v| v.len()).sum::<usize>())
@@ -440,9 +457,8 @@ fn explore_workers_revisit_queue_rayon<'scope, F>(
                 break;
             }
 
-            // After each interval, drain saved states and distribute as new tasks
-            let saved = must.borrow_mut().drain_saved_states();
-            let surplus = filter_nonempty_work_items(saved);
+            // After each interval, distribute surplus work as new tasks
+            let surplus = take_surplus_work(&must, &conf, &metrics);
             spawn_batched_tasks(
                 scope, surplus, &conf, &f, &metrics, &results, &failure, interval, batch_size,
             );
@@ -521,6 +537,10 @@ fn rayon_queue_task<'scope, F>(
 ) where
     F: Fn() + Send + Sync + 'static,
 {
+    if conf.split_revisits_across_workers {
+        metrics.pending_tasks.fetch_sub(1, Ordering::Relaxed);
+    }
+
     // A worker has panicked: drop this batch unexplored.
     if failure.is_stopped() {
         return;
@@ -584,11 +604,11 @@ fn rayon_queue_task<'scope, F>(
                 break;
             }
 
-            // Drain saved states produced by backward revisits during this
-            // interval. These are new branching points to explore. Distribute
-            // them as child rayon tasks for parallel exploration.
-            let saved = must.borrow_mut().drain_saved_states();
-            let surplus_items = filter_nonempty_work_items(saved);
+            // Take saved states produced by backward revisits during this
+            // interval (and, with split_revisits_across_workers, shares of a
+            // choice's untried values). These are new branching points to
+            // explore. Distribute them as child rayon tasks.
+            let surplus_items = take_surplus_work(&must, conf, metrics);
 
             if !surplus_items.is_empty() {
                 let total_revisits: usize = surplus_items
@@ -639,9 +659,8 @@ fn rayon_queue_task<'scope, F>(
 
 /// Split work items into batches and spawn a rayon task per batch.
 ///
-/// Consumes `items` by value (moves, not clones) to avoid duplicating
-/// ExecutionGraph data. Each batch becomes a separate rayon task that
-/// will be scheduled via work-stealing across the thread pool.
+/// If split_revisits_across_workers is enabled, first splits work items
+/// with many revisits so they can be distributed across multiple workers.
 /// Spawns nothing once a worker has panicked.
 fn spawn_batched_tasks<'scope, F>(
     scope: &rayon::Scope<'scope>,
@@ -659,6 +678,34 @@ fn spawn_batched_tasks<'scope, F>(
     if items.is_empty() || failure.is_stopped() {
         return;
     }
+
+    // Optionally split work items by revisits for better load balancing
+    let items = if conf.split_revisits_across_workers {
+        let num_workers = conf.partitioned_num_threads.unwrap_or_else(num_cpus::get);
+        let before_count = items.len();
+        let before_revisits: usize = items
+            .iter()
+            .map(|(_, rq)| rq.values().map(|v| v.len()).sum::<usize>())
+            .sum();
+
+        let split_items = split_work_items_by_revisits(items, num_workers);
+
+        let after_count = split_items.len();
+
+        if after_count > before_count {
+            let target = (before_revisits / num_workers).max(3);
+            println!(
+                "  Split {} items ({} revisits) -> {} items (target ~{} revisits/item for {} workers)",
+                before_count, before_revisits, after_count, target, num_workers
+            );
+        }
+
+        split_items
+    } else {
+        items
+    };
+
+    // Batch and spawn tasks
     let mut iter = items.into_iter().peekable();
     while iter.peek().is_some() {
         let batch: Vec<QueueWorkItem> = iter.by_ref().take(batch_size).collect();
@@ -668,6 +715,9 @@ fn spawn_batched_tasks<'scope, F>(
         let metrics = metrics.clone();
         let failure = failure.clone();
         let child_id = metrics.total_spawned.fetch_add(1, Ordering::Relaxed);
+        if conf.split_revisits_across_workers {
+            metrics.pending_tasks.fetch_add(1, Ordering::Relaxed);
+        }
 
         scope.spawn(move |s| {
             rayon_queue_task(
@@ -687,6 +737,155 @@ fn filter_nonempty_work_items(
         .into_iter()
         .filter(|(_, rq)| !rq.is_empty())
         .collect()
+}
+
+/// Collects the work to hand off to new tasks after an interval: the saved
+/// states and, with `split_revisits_across_workers`, shares of the untried
+/// values of one choice in the current state, as many as needed for the
+/// workers that the queued tasks will not keep busy.
+fn take_surplus_work(
+    must: &Rc<RefCell<Must>>,
+    conf: &Config,
+    metrics: &RayonQueueMetrics,
+) -> Vec<QueueWorkItem> {
+    let mut must = must.borrow_mut();
+    let mut items = filter_nonempty_work_items(must.drain_saved_states());
+    if conf.split_revisits_across_workers {
+        let wanted = metrics
+            .num_workers
+            .saturating_sub(metrics.pending_tasks.load(Ordering::Relaxed))
+            .saturating_sub(items.len());
+        if wanted > 0 {
+            items.extend(split_current_choice_values(&mut must, wanted));
+        }
+    }
+    items
+}
+
+/// Splits the untried values of one nondet choice of the current state into
+/// up to `parts` new work items. Needed because saved states, the other source
+/// of work items, are only created by backward revisits, so the forward
+/// revisits of choices would otherwise stay with the current worker.
+///
+/// Picks the lowest-stamp forward revisit of a `Choice` with at least two
+/// untried values: it is closest to the root, so it has the largest subtree.
+/// Its untried values are dealt round-robin into at most `parts + 1` shares,
+/// so that each share spreads over the whole range. The current state keeps
+/// the first share. Each other share becomes a work item: a copy of the
+/// current graph in which the choice has only that share left, with a queue
+/// holding only that choice's revisit. Every untried value is in exactly one
+/// share, so none is explored twice or lost, and the forward revisit itself
+/// is processed unchanged.
+///
+/// Must be called between executions (after `explore()` stopped at
+/// `max_iterations`), while the current queue belongs to the current graph.
+fn split_current_choice_values(must: &mut Must, parts: usize) -> Vec<QueueWorkItem> {
+    let (graph, rqueue) = must.current_graph_and_rqueue_mut();
+
+    let found = rqueue.iter().find_map(|(stamp, revs)| {
+        revs.iter().find_map(|rev| match (rev, graph.label(rev.pos())) {
+            (RevisitEnum::ForwardRevisit(_), LabelEnum::Choice(ch))
+                if ch.available().len() >= 2 =>
+            {
+                // Sorted so that dealing round-robin spreads each share over
+                // the whole range.
+                let mut values = ch.available().to_vec();
+                values.sort_unstable();
+                Some((*stamp, rev.clone(), values))
+            }
+            _ => None,
+        })
+    });
+    let Some((stamp, rev, values)) = found else {
+        return Vec::new();
+    };
+
+    let num_shares = (parts + 1).min(values.len());
+    let mut shares = vec![Vec::new(); num_shares];
+    for (i, value) in values.into_iter().enumerate() {
+        shares[i % num_shares].push(value);
+    }
+
+    let pos = rev.pos();
+    let set_share = |g: &mut ExecutionGraph, share: Vec<usize>| match g.label_mut(pos) {
+        LabelEnum::Choice(ch) => ch.set_available(share),
+        _ => unreachable!("the revisited event is a choice"),
+    };
+
+    let mut shares = shares.into_iter();
+    let kept = shares.next().expect("at least two shares");
+    let items: Vec<QueueWorkItem> = shares
+        .map(|share| {
+            let mut g = graph.clone();
+            set_share(&mut g, share);
+            (g, BTreeMap::from([(stamp, vec![rev.clone()])]))
+        })
+        .collect();
+    set_share(graph, kept);
+    items
+}
+
+/// Split work items with many revisits into smaller chunks for better load balancing.
+/// Clones graphs so that revisits for the same graph can be distributed to different workers.
+///
+/// Target revisits per item is calculated based on total work and available workers:
+/// aim for roughly equal distribution across all workers.
+fn split_work_items_by_revisits(
+    items: Vec<QueueWorkItem>,
+    num_workers: usize,
+) -> Vec<QueueWorkItem> {
+    if items.is_empty() || num_workers == 0 {
+        return items;
+    }
+
+    // Calculate total revisits and target per work item
+    let total_revisits: usize = items
+        .iter()
+        .map(|(_, rq)| rq.values().map(|v| v.len()).sum::<usize>())
+        .sum();
+
+    // Target: distribute work evenly across workers, but don't split too finely
+    let target_revisits_per_item = (total_revisits / num_workers).max(10);
+
+    let mut result = Vec::new();
+
+    for (graph, rqueue) in items {
+        // Count total revisits in this work item
+        let total_revisits_in_item: usize = rqueue.values().map(|v| v.len()).sum();
+
+        if total_revisits_in_item <= target_revisits_per_item {
+            // Small enough, keep as-is
+            result.push((graph, rqueue));
+            continue;
+        }
+
+        // Split revisits into chunks
+        let num_chunks =
+            (total_revisits_in_item + target_revisits_per_item - 1) / target_revisits_per_item;
+
+        // Flatten all revisits into a single vector
+        let mut all_revisits: Vec<(usize, RevisitEnum)> = Vec::new();
+        for (stamp, revisits) in rqueue {
+            for revisit in revisits {
+                all_revisits.push((stamp, revisit));
+            }
+        }
+
+        // Split into chunks and create new work items (with cloned graphs)
+        let chunk_size = (all_revisits.len() + num_chunks - 1) / num_chunks;
+        for chunk in all_revisits.chunks(chunk_size) {
+            let mut new_rqueue = BTreeMap::new();
+            for (stamp, revisit) in chunk {
+                new_rqueue
+                    .entry(*stamp)
+                    .or_insert_with(Vec::new)
+                    .push(revisit.clone());
+            }
+            result.push((graph.clone(), new_rqueue));
+        }
+    }
+
+    result
 }
 
 /// Run executions using a caller-provided `ContinuationPool`.

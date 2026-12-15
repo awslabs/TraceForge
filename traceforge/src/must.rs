@@ -232,6 +232,10 @@ impl Must {
         self.rng.random_range(0..=1) == 0
     }
 
+    pub(crate) fn gen_choice(&mut self, range: &std::ops::RangeInclusive<usize>) -> usize {
+        self.rng.random_range(range.clone())
+    }
+
     pub(crate) fn current() -> Option<Rc<RefCell<Must>>> {
         CURRENT_MUST.with(|current_must| current_must.borrow().clone())
     }
@@ -411,6 +415,12 @@ impl Must {
     /// Check if the current state's revisit queue is empty.
     pub(crate) fn current_rqueue_empty(&self) -> bool {
         self.current.rqueue.is_empty()
+    }
+
+    /// Mutable access to the current graph and its revisit queue, for
+    /// parallel exploration to split pending work between workers.
+    pub(crate) fn current_graph_and_rqueue_mut(&mut self) -> (&mut ExecutionGraph, &mut RQueue) {
+        (&mut self.current.graph, &mut self.current.rqueue)
     }
 
     /// Load a state stack with partitioned queues (for parallel workers).
@@ -915,22 +925,38 @@ impl Must {
         value
     }
 
-    pub(crate) fn handle_choice(&mut self, chlab: Choice) -> usize {
-        let result = chlab.result();
-        let end = *chlab.range().end();
-
-        if self.is_replay(chlab.pos()) {
+    /// Handles a nondet choice over `range` at `pos`. The initial value is
+    /// drawn from the seeded rng only when the choice is handled, not when it
+    /// is replayed, so the rng advances once per handled choice regardless of
+    /// how often events are replayed.
+    pub(crate) fn handle_choice(
+        &mut self,
+        pos: Event,
+        mut range: std::ops::RangeInclusive<usize>,
+    ) -> usize {
+        if self.is_replay(pos) {
+            // This label is only compared against the stored one (by range)
+            // and then dropped; the result comes from the stored label. Do not
+            // store it (e.g. via `recover_lost_data`): its result, maximal and
+            // available values are placeholders, while the stored label holds
+            // the exploration state of the choice.
+            let chlab = Choice::for_replay(pos, range);
             info!("| Replay Mode for {}", chlab);
             // Try to see if the `current_event` matches `chlab`
-            let lab = LabelEnum::Choice(chlab.clone());
+            let lab = LabelEnum::Choice(chlab);
             self.current.graph.validate_replay_event(&lab);
             self.process_event(lab);
-            if let LabelEnum::Choice(tclab) = self.current.graph.label(chlab.pos()) {
+            if let LabelEnum::Choice(tclab) = self.current.graph.label(pos) {
                 return tclab.result();
             }
             std::io::stderr().flush().unwrap();
             panic!();
         }
+
+        let init_value = self.gen_choice(&range);
+        let chlab = Choice::new(pos, &mut range, init_value);
+        let result = chlab.result();
+        let has_more_choices = !chlab.available().is_empty();
         info!("| Handle Mode for {}", chlab);
 
         let pos = self.add_to_graph(LabelEnum::Choice(chlab));
@@ -939,8 +965,8 @@ impl Must {
         if self.config.mode == ExplorationMode::Estimation {
             return self.pick_choice(pos);
         }
-        if result < end {
-            // a revisit is needed only if the range has further elements
+
+        if has_more_choices {
             push_worklist(
                 &mut self.current.rqueue,
                 stamp,
@@ -1897,7 +1923,7 @@ impl Must {
             // Instead of checking if a send is read by a stamp-earlier receive,
             // we handle this via the revisitable flag on the corresponding receive.
             LabelEnum::SendMsg(slab) => !slab.is_dropped(),
-            LabelEnum::Choice(chlab) => chlab.result() == *chlab.range().end(),
+            LabelEnum::Choice(chlab) => chlab.result() == chlab.maximal(),
             #[cfg(feature = "symbolic")]
             LabelEnum::ConstraintEval(c) => self.is_maximal_constraint(c, rev),
             #[cfg(feature = "symbolic")]
@@ -2091,17 +2117,20 @@ impl Must {
         match lab {
             LabelEnum::CToss(ctlab) => ctlab.set_result(!ctlab.result()),
             LabelEnum::Choice(chlab) => {
-                let result = chlab.result();
-                let end = *chlab.range().end();
-                chlab.set_result(result + 1);
+                if !chlab.available().is_empty() {
+                    // Pick uniformly among the untried values, in O(1).
+                    let chosen_idx = self.rng.random_range(0..chlab.available().len());
+                    let new_result = chlab.take_available(chosen_idx);
+                    chlab.set_result(new_result);
 
-                if result + 1 < end {
-                    // we have not reached the end yet, so set another revisit
-                    push_worklist(
-                        &mut self.current.rqueue,
-                        stamp,
-                        RevisitEnum::new_forward(pos, Event::new_init()),
-                    );
+                    if !chlab.available().is_empty() {
+                        // Re-insert forward revisit with Default placement
+                        push_worklist(
+                            &mut self.current.rqueue,
+                            stamp,
+                            RevisitEnum::new_forward(pos, Event::new_init()),
+                        );
+                    }
                 }
             }
             LabelEnum::Sample(sample) => {

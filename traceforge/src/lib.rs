@@ -40,7 +40,7 @@ pub use crate::msg::Val;
 
 use channel::{cons_to_model, self_loc_comm, thread_loc_comm, Receiver};
 use coverage::ExecutionObserver;
-use event_label::{Block, BlockType, CToss, Choice, RecvMsg, SendMsg};
+use event_label::{Block, BlockType, CToss, RecvMsg, SendMsg};
 use loc::{CommunicationModel, Loc, RecvLoc, SendLoc};
 use msg::Message;
 
@@ -242,6 +242,7 @@ pub struct Config {
     pub(crate) warmup: usize,
     pub(crate) iterations_until_split: usize,
     pub(crate) state_batch_size: usize,
+    pub(crate) split_revisits_across_workers: bool,
     pub(crate) keep_per_execution_coverage: bool,
     pub(crate) predetermined_choices: HashMap<String, Vec<Vec<bool>>>,
     pub(crate) predetermined_global_choices: HashMap<String, bool>,
@@ -315,6 +316,7 @@ impl ConfigBuilder {
             warmup: 100,
             iterations_until_split: 100,
             state_batch_size: 1,
+            split_revisits_across_workers: false,
             keep_per_execution_coverage: false,
 	        predetermined_choices: HashMap::new(),
             predetermined_global_choices: HashMap::new(),
@@ -552,6 +554,15 @@ impl ConfigBuilder {
     pub fn with_state_batch_size(mut self, batch_size: usize) -> Self {
         assert!(batch_size > 0, "state_batch_size must be > 0");
         self.0.state_batch_size = batch_size;
+        self
+    }
+
+    /// Enables splitting work items by revisits for better load balancing in parallel exploration.
+    /// Default is false. When enabled, work items with many revisits are split across workers,
+    /// and, while fewer tasks are queued than there are workers, the untried values of a nondet
+    /// choice (over a range) of a worker's current state are split across new tasks.
+    pub fn with_split_revisits_across_workers(mut self, enabled: bool) -> Self {
+        self.0.split_revisits_across_workers = enabled;
         self
     }
 
@@ -1681,8 +1692,8 @@ impl Nondet<usize> for RangeInclusive<usize> {
             if self.start() > self.end() {
                 panic!("Range {:?} is not well-formed", self)
             }
-            let mut r = RangeInclusive::new(*self.start(), *self.end());
-            s.must.borrow_mut().handle_choice(Choice::new(pos, &mut r))
+            let r = RangeInclusive::new(*self.start(), *self.end());
+            s.must.borrow_mut().handle_choice(pos, r)
         })
     }
 }
@@ -1695,8 +1706,8 @@ impl Nondet<usize> for Range<usize> {
             if self.start >= self.end {
                 panic!("Range {:?} is not well-formed", self)
             }
-            let mut r = RangeInclusive::new(self.start, self.end - 1);
-            s.must.borrow_mut().handle_choice(Choice::new(pos, &mut r))
+            let r = RangeInclusive::new(self.start, self.end - 1);
+            s.must.borrow_mut().handle_choice(pos, r)
         })
     }
 }

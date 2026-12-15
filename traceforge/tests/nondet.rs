@@ -470,3 +470,48 @@ fn test_named_nondet_two_threads_mixed_names() {
         assert!(stats.execs == 1);
     }
 }
+#[test]
+fn test_nondet_range_order_is_reproducible_for_a_seed() {
+    // The order in which the values of a range are explored is drawn from the
+    // seeded rng, so it must be the same in every run with the same seed.
+    static VALUES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let explored_values = || {
+        VALUES.lock().unwrap().clear();
+        verify(Config::builder().with_seed(42).build(), || {
+            let x = (0..20usize).nondet();
+            VALUES.lock().unwrap().push(x);
+        });
+        VALUES.lock().unwrap().clone()
+    };
+    let first = explored_values();
+    assert_eq!(first.len(), 20);
+    for _ in 0..5 {
+        assert_eq!(explored_values(), first);
+    }
+}
+
+#[test]
+fn test_nondet_range_replay_does_not_draw_from_the_seeded_rng() {
+    // The seeded rng must advance once for the initial value of a handled
+    // choice and once per forward revisit, but not when a choice is replayed
+    // (here, x is replayed in every execution after the first). Rebuild the
+    // expected order with the same rng and the same draws, picking each next
+    // value by index among the untried values (ascending at first) and
+    // removing it with `swap_remove`, as the choice label does.
+    use rand::{RngExt, SeedableRng};
+    let mut rng = rand_pcg::Pcg64Mcg::seed_from_u64(42);
+    let init = rng.random_range(0..=9usize);
+    let mut expected = vec![init];
+    let mut untried: Vec<usize> = (0..10).filter(|&v| v != init).collect();
+    while !untried.is_empty() {
+        let idx = rng.random_range(0..untried.len());
+        expected.push(untried.swap_remove(idx));
+    }
+
+    static VALUES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    verify(Config::builder().with_seed(42).build(), || {
+        let x = (0..10usize).nondet();
+        VALUES.lock().unwrap().push(x);
+    });
+    assert_eq!(*VALUES.lock().unwrap(), expected);
+}
