@@ -228,12 +228,34 @@ impl Must {
         self.global_named_choices.clear();
     }
 
-    pub(crate) fn gen_bool(&mut self) -> bool {
-        self.rng.random_range(0..=1) == 0
+    /// Whether nondet choices explore their values in a random order drawn
+    /// from the seeded rng: only under `SchedulePolicy::Arbitrary`. Under LTR,
+    /// they explore `false` before `true` and ranges in ascending order,
+    /// without drawing, so exploration does not depend on the seed. Even under
+    /// `Arbitrary`, a choice draws only when there is something to choose: not
+    /// when it is replayed, and not when a single value is left.
+    fn randomizes_choices(&self) -> bool {
+        self.config.schedule_policy == SchedulePolicy::Arbitrary
     }
 
-    pub(crate) fn gen_choice(&mut self, range: &std::ops::RangeInclusive<usize>) -> usize {
-        self.rng.random_range(range.clone())
+    /// The first value of a Boolean choice: random under `Arbitrary`, `false`
+    /// under LTR.
+    fn gen_bool(&mut self) -> bool {
+        if self.randomizes_choices() {
+            self.rng.random_range(0..=1) == 0
+        } else {
+            false
+        }
+    }
+
+    /// The first value of a choice over `range`: random under `Arbitrary`, the
+    /// start of the range under LTR or if it is the only value.
+    fn gen_choice(&mut self, range: &std::ops::RangeInclusive<usize>) -> usize {
+        if self.randomizes_choices() && range.start() < range.end() {
+            self.rng.random_range(range.clone())
+        } else {
+            *range.start()
+        }
     }
 
     pub(crate) fn current() -> Option<Rc<RefCell<Must>>> {
@@ -865,19 +887,28 @@ impl Must {
         chan
     }
 
-    pub(crate) fn handle_ctoss(&mut self, ctlab: CToss) -> bool {
-        if self.is_replay(ctlab.pos()) {
-            info!("| Replay Mode for {}", ctlab);
-            // Try to see if the `current_event` matches `ctlab`
-            let lab = LabelEnum::CToss(ctlab.clone());
+    /// Handles a Boolean choice at `pos`, with `name` if it comes from
+    /// `named_nondet`. `gen_bool` is called only when the choice is handled,
+    /// not when it is replayed.
+    pub(crate) fn handle_ctoss(&mut self, pos: Event, name: Option<&str>) -> bool {
+        if self.is_replay(pos) {
+            info!("| Replay Mode for {}", self.current.graph.label(pos));
+            // A placeholder: validation ignores a toss's value, and the
+            // result comes from the stored label.
+            let lab = LabelEnum::CToss(CToss::new(pos, false));
             self.current.graph.validate_replay_event(&lab);
             self.process_event(lab);
-            if let LabelEnum::CToss(tclab) = self.current.graph.label(ctlab.pos()) {
+            if let LabelEnum::CToss(tclab) = self.current.graph.label(pos) {
                 return tclab.result();
             }
             std::io::stderr().flush().unwrap();
             panic!();
         }
+        let toss = self.gen_bool();
+        let ctlab = match name {
+            Some(name) => CToss::new(pos, toss).with_name(name.to_string()),
+            None => CToss::new(pos, toss),
+        };
         info!("| Handle Mode for {}", ctlab);
         let maximal = ctlab.maximal();
 
@@ -925,10 +956,8 @@ impl Must {
         value
     }
 
-    /// Handles a nondet choice over `range` at `pos`. The initial value is
-    /// drawn from the seeded rng only when the choice is handled, not when it
-    /// is replayed, so the rng advances once per handled choice regardless of
-    /// how often events are replayed.
+    /// Handles a nondet choice over `range` at `pos`. `gen_choice` is called
+    /// only when the choice is handled, not when it is replayed.
     pub(crate) fn handle_choice(
         &mut self,
         pos: Event,
@@ -1315,7 +1344,7 @@ impl Must {
     /// `complete_execution` returns false if there is another execution to do, or
     /// true if there is nothing more to explore.
     ///
-    /// It takes a Rc<RefCell<Must>>, rather than &mut self, because it needs
+    /// It takes a `Rc<RefCell<Must>>`, rather than `&mut self`, because it needs
     /// the ability to call into Must model code (the monitor on_stop) while
     /// not holding a reference to entire Must object.
     pub(crate) fn complete_execution(must: &Rc<RefCell<Must>>) -> bool {
@@ -2088,6 +2117,7 @@ impl Must {
         info!("[revisit/forward] start {} <= {}", rev.pos, placement);
         let pos = rev.pos;
         let stamp = self.current.graph.label(pos).stamp();
+        let randomizes_choices = self.randomizes_choices();
 
         if matches!(self.current.graph.label(pos), LabelEnum::Inbox(_)) {
             if let RevisitPlacement::Inbox(sends) = &rev.rev {
@@ -2118,9 +2148,22 @@ impl Must {
             LabelEnum::CToss(ctlab) => ctlab.set_result(!ctlab.result()),
             LabelEnum::Choice(chlab) => {
                 if !chlab.available().is_empty() {
-                    // Pick uniformly among the untried values, in O(1).
-                    let chosen_idx = self.rng.random_range(0..chlab.available().len());
-                    let new_result = chlab.take_available(chosen_idx);
+                    // Both picks are O(1).
+                    let new_result = if randomizes_choices {
+                        // Uniformly among the untried values.
+                        let untried = chlab.available().len();
+                        let chosen_idx = if untried > 1 {
+                            self.rng.random_range(0..untried)
+                        } else {
+                            0
+                        };
+                        chlab.take_available(chosen_idx)
+                    } else {
+                        // The smallest untried value.
+                        chlab
+                            .take_smallest_available()
+                            .expect("untried values are not empty")
+                    };
                     chlab.set_result(new_result);
 
                     if !chlab.available().is_empty() {
@@ -2764,6 +2807,26 @@ mod tests {
         thread::construct_thread_id,
         Config, LabelEnum,
     };
+
+    #[test]
+    fn choices_draw_only_when_there_is_something_to_choose() {
+        let arbitrary = Config::builder()
+            .with_policy(SchedulePolicy::Arbitrary)
+            .build();
+        let mut must = Must::new(arbitrary, false);
+        let before = must.rng.clone();
+        assert_eq!(must.gen_choice(&(5..=5)), 5);
+        assert!(must.rng == before, "a single-value range drew from the rng");
+        must.gen_choice(&(5..=6));
+        assert!(must.rng != before, "a range of two values did not draw");
+
+        // Under LTR, choices never draw.
+        let mut must = Must::new(Config::builder().build(), false);
+        let before = must.rng.clone();
+        assert_eq!(must.gen_choice(&(5..=9)), 5);
+        assert!(!must.gen_bool());
+        assert!(must.rng == before, "a choice drew from the rng under LTR");
+    }
 
     fn setup_must_for_replay() -> Must {
         let main_tid = construct_thread_id(0);

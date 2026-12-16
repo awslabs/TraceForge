@@ -37,17 +37,29 @@ fn program(slow_failure: bool) {
     assert!(!all_received, "received every message in the order {:?}", received);
 }
 
-fn config(parallel: bool, trace: &str) -> Config {
+#[derive(Clone, Copy)]
+enum Exploration {
+    Sequential,
+    Parallel,
+    /// Parallel, with `with_split_revisits_across_workers`.
+    ParallelWithSplit,
+}
+
+fn config(exploration: Exploration, trace: &str) -> Config {
     let builder = Config::builder()
         .with_policy(SchedulePolicy::LTR)
         .with_error_trace(trace);
-    if parallel {
+    let parallel = |builder: traceforge::ConfigBuilder| {
         builder
             .with_partitioned_parallelization(true)
             .with_partitioned_num_threads(4)
-            .build()
-    } else {
-        builder.build()
+    };
+    match exploration {
+        Exploration::Sequential => builder.build(),
+        Exploration::Parallel => parallel(builder).build(),
+        Exploration::ParallelWithSplit => parallel(builder)
+            .with_split_revisits_across_workers(true)
+            .build(),
     }
 }
 
@@ -84,20 +96,21 @@ fn trace_path(label: &str, run: usize) -> PathBuf {
 /// Runs `verify`, then replays the trace file it wrote. Returns the two assert
 /// messages, or a description of what went wrong instead.
 fn verify_then_replay(
-    parallel: bool,
+    exploration: Exploration,
     slow_failure: bool,
     run: usize,
 ) -> Result<(String, String), String> {
-    let label = match (parallel, slow_failure) {
-        (false, _) => "sequential",
-        (true, false) => "parallel",
-        (true, true) => "parallel-slow",
+    let label = match exploration {
+        Exploration::Sequential => "sequential",
+        Exploration::Parallel => "parallel",
+        Exploration::ParallelWithSplit => "parallel-split",
     };
-    let path = trace_path(label, run);
+    let label = format!("{}{}", label, if slow_failure { "-slow" } else { "" });
+    let path = trace_path(&label, run);
     let path_str = path.to_str().unwrap().to_string();
     let _ = std::fs::remove_file(&path);
 
-    let conf = config(parallel, &path_str);
+    let conf = config(exploration, &path_str);
     let verified = match catch_unwind(AssertUnwindSafe(|| {
         verify(conf, move || program(slow_failure))
     })) {
@@ -125,10 +138,10 @@ fn verify_then_replay(
     Ok((verified, replayed))
 }
 
-fn assert_trace_matches_reported_failure(parallel: bool, slow_failure: bool) {
+fn assert_trace_matches_reported_failure(exploration: Exploration, slow_failure: bool) {
     let mut problems = Vec::new();
     for run in 0..RUNS {
-        match verify_then_replay(parallel, slow_failure, run) {
+        match verify_then_replay(exploration, slow_failure, run) {
             Ok((verified, replayed)) => {
                 println!("run {}: verify: {} | replay: {}", run, verified, replayed);
                 if verified != replayed {
@@ -158,13 +171,13 @@ fn assert_trace_matches_reported_failure(parallel: bool, slow_failure: bool) {
 #[test]
 #[serial]
 fn sequential_error_trace_replays_the_reported_failure() {
-    assert_trace_matches_reported_failure(false, false);
+    assert_trace_matches_reported_failure(Exploration::Sequential, false);
 }
 
 #[test]
 #[serial]
 fn parallel_error_trace_replays_the_reported_failure() {
-    assert_trace_matches_reported_failure(true, false);
+    assert_trace_matches_reported_failure(Exploration::Parallel, false);
 }
 
 /// Several workers fail at about the same time: only the first may write the
@@ -172,5 +185,14 @@ fn parallel_error_trace_replays_the_reported_failure() {
 #[test]
 #[serial]
 fn parallel_error_trace_replays_the_reported_failure_when_workers_fail_together() {
-    assert_trace_matches_reported_failure(true, true);
+    assert_trace_matches_reported_failure(Exploration::Parallel, true);
+}
+
+/// The same with the revisits of current states handed out as well, so that
+/// workers stop while tasks are being split off and spawned.
+#[test]
+#[serial]
+fn parallel_error_trace_replays_the_reported_failure_with_split_revisits() {
+    assert_trace_matches_reported_failure(Exploration::ParallelWithSplit, false);
+    assert_trace_matches_reported_failure(Exploration::ParallelWithSplit, true);
 }

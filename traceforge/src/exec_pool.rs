@@ -443,10 +443,10 @@ impl ExecutionPool {
             .clone()
     }
 
-    /// Adds an Option<ExecutionGraph> to the shared queue and then calls
+    /// Adds an `Option<ExecutionGraph>` to the shared queue and then calls
     /// notify_one() on the shared condition variable to wake up one of the
     /// Workers to process a queued graph. If enqueue() is called with
-    /// Option<None>, then the default ExecutionGraph that comes bundled with
+    /// `None`, then the default ExecutionGraph that comes bundled with
     /// on the TraceForge object is used. (Generally this should only be invoked to
     /// start the processing.
     ///

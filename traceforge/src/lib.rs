@@ -134,7 +134,7 @@ impl Default for BranchingStrategy {
 
 /// Available TraceForge modes. These are not set directly
 /// by the user, but rather by the way TraceForge is called
-/// (e.g., [`verify`] vs [`estimate`])
+/// (e.g., [`verify`] vs [`estimate_execs`])
 #[derive(PartialEq, Clone, Copy, Serialize, Deserialize, Debug)]
 pub(crate) enum ExplorationMode {
     Verification,
@@ -557,10 +557,12 @@ impl ConfigBuilder {
         self
     }
 
-    /// Enables splitting work items by revisits for better load balancing in parallel exploration.
-    /// Default is false. When enabled, work items with many revisits are split across workers,
-    /// and, while fewer tasks are queued than there are workers, the untried values of a nondet
-    /// choice (over a range) of a worker's current state are split across new tasks.
+    /// Enables splitting the revisits of a worker's current state for better load balancing in
+    /// parallel exploration. Default is false. Saved states are handed to new tasks either way.
+    /// When enabled, and while fewer tasks are outstanding than there are threads, a worker also
+    /// hands its pending revisits (Boolean choices, receives that can read from another send,
+    /// backward revisits, ...) to new tasks, one per task; the untried values of a range choice
+    /// are split into shares. The executions explored are the same as without this option.
     pub fn with_split_revisits_across_workers(mut self, enabled: bool) -> Self {
         self.0.split_revisits_across_workers = enabled;
         self
@@ -1440,8 +1442,7 @@ pub fn nondet() -> bool {
     switch();
     ExecutionState::with(|s| {
         let pos = s.next_pos();
-        let toss = s.must.borrow_mut().gen_bool();
-        s.must.borrow_mut().handle_ctoss(CToss::new(pos, toss))
+        s.must.borrow_mut().handle_ctoss(pos, None)
     })
 }
 #[deprecated(
@@ -1648,10 +1649,7 @@ pub fn named_nondet(name: &str) -> bool {
             }
         }
 
-        // Release the mutable borrow so gen_bool() and handle_ctoss() can each borrow independently.
-        drop(must);
-        let toss = s.must.borrow_mut().gen_bool();
-        s.must.borrow_mut().handle_ctoss(CToss::new(pos, toss).with_name(name.to_string()))
+        must.handle_ctoss(pos, Some(name))
     })
 }
 
@@ -1668,8 +1666,7 @@ impl TypeNondet for bool {
         switch();
         ExecutionState::with(|s| {
             let pos = s.next_pos();
-            let toss = s.must.borrow_mut().gen_bool();
-            s.must.borrow_mut().handle_ctoss(CToss::new(pos, toss))
+            s.must.borrow_mut().handle_ctoss(pos, None)
         })
     }
 }

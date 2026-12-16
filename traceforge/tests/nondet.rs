@@ -1,6 +1,7 @@
 use traceforge::*;
 use traceforge::{thread, Nondet, Config};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 #[test]
 fn test_nondet() {
@@ -470,48 +471,262 @@ fn test_named_nondet_two_threads_mixed_names() {
         assert!(stats.execs == 1);
     }
 }
+
+/// Runs `choose` as the program to verify under `config`, and returns the
+/// value it returned in each execution, in the order of the executions.
+fn explored_values<T: Send + 'static>(config: Config, choose: fn() -> T) -> Vec<T> {
+    let values = Arc::new(Mutex::new(Vec::new()));
+    let sink = values.clone();
+    verify(config, move || {
+        let value = choose();
+        sink.lock().unwrap().push(value);
+    });
+    let mut values = values.lock().unwrap();
+    std::mem::take(&mut *values)
+}
+
+fn arbitrary_with_seed(seed: u64) -> Config {
+    Config::builder()
+        .with_policy(SchedulePolicy::Arbitrary)
+        .with_seed(seed)
+        .build()
+}
+
+const SEEDS: [u64; 5] = [0, 1, 7, 42, 123_456_789];
+
 #[test]
 fn test_nondet_range_order_is_reproducible_for_a_seed() {
-    // The order in which the values of a range are explored is drawn from the
-    // seeded rng, so it must be the same in every run with the same seed.
-    static VALUES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let explored_values = || {
-        VALUES.lock().unwrap().clear();
-        verify(Config::builder().with_seed(42).build(), || {
-            let x = (0..20usize).nondet();
-            VALUES.lock().unwrap().push(x);
-        });
-        VALUES.lock().unwrap().clone()
-    };
-    let first = explored_values();
+    // Under Arbitrary, the order in which the values of a range are explored
+    // is drawn from the seeded rng, so it must be the same in every run with
+    // the same seed.
+    let first = explored_values(arbitrary_with_seed(42), || (0..20usize).nondet());
     assert_eq!(first.len(), 20);
     for _ in 0..5 {
-        assert_eq!(explored_values(), first);
+        assert_eq!(
+            explored_values(arbitrary_with_seed(42), || (0..20usize).nondet()),
+            first
+        );
     }
+}
+
+/// Rebuilds, from the draws of the seeded rng, the values that
+/// `x = (0..10).nondet()` takes in each execution of a program run under
+/// Arbitrary with seed 42, where `x` comes after a Boolean choice if
+/// `bool_first`. Then `x` explores its values twice: before and after the
+/// Boolean is flipped.
+///
+/// The scheduler and the worklist draw from the same rng under Arbitrary:
+/// once per scheduling decision, and once per popped revisit. `sched` gives
+/// the number of scheduling decisions in each execution before the first
+/// choice, between the two choices, and after the last one. Choices draw when
+/// they are handled and when a forward revisit picks among at least two
+/// values; if `draw_on_replay`, also each time they are replayed.
+fn modelled_x_order(bool_first: bool, sched: [usize; 3], draw_on_replay: bool) -> Vec<usize> {
+    use rand::{RngExt, SeedableRng};
+    let mut rng = rand_pcg::Pcg64Mcg::seed_from_u64(42);
+    // What the scheduler draws to pick among one runnable thread.
+    let schedule = |rng: &mut rand_pcg::Pcg64Mcg, n: usize| {
+        for _ in 0..n {
+            rand::seq::index::sample(rng, 1, 1);
+        }
+    };
+    let draw_bool = |rng: &mut rand_pcg::Pcg64Mcg| rng.random_range(0..=1) == 0;
+    let draw_x = |rng: &mut rand_pcg::Pcg64Mcg| rng.random_range(0..=9usize);
+    // Popping a revisit that is alone at the top stamp.
+    let pop = |rng: &mut rand_pcg::Pcg64Mcg| rng.random_range(0..1usize);
+
+    let mut explored = Vec::new();
+    for pass in 0..if bool_first { 2 } else { 1 } {
+        // The first execution of the pass, in which x is handled.
+        schedule(&mut rng, sched[0]);
+        if bool_first {
+            if pass == 0 {
+                draw_bool(&mut rng);
+            } else if draw_on_replay {
+                draw_bool(&mut rng);
+            }
+            schedule(&mut rng, sched[1]);
+        }
+        let init = draw_x(&mut rng);
+        schedule(&mut rng, sched[2]);
+        explored.push(init);
+        // The untried values, descending at first, picked by index and
+        // removed with `swap_remove`, as the choice label does.
+        let mut untried: Vec<usize> = (0..10).rev().filter(|&v| v != init).collect();
+        while !untried.is_empty() {
+            pop(&mut rng); // x's revisit
+            let idx = if untried.len() > 1 { rng.random_range(0..untried.len()) } else { 0 };
+            explored.push(untried.swap_remove(idx));
+            schedule(&mut rng, sched[0]);
+            if bool_first {
+                if draw_on_replay {
+                    draw_bool(&mut rng);
+                }
+                schedule(&mut rng, sched[1]);
+            }
+            if draw_on_replay {
+                draw_x(&mut rng);
+            }
+            schedule(&mut rng, sched[2]);
+        }
+        if bool_first && pass == 0 {
+            pop(&mut rng); // the Boolean's flip
+        }
+    }
+    explored
+}
+
+/// Checks that `explored`, the values of x in each execution, match
+/// `modelled_x_order` without replay draws for some numbers of scheduling
+/// decisions, and with replay draws for none, so as not to hard-code the
+/// scheduler's numbers. Each draw takes one step of the rng, so the two models
+/// never make the same sequence of draws: with replay draws, every execution
+/// after the first takes more steps.
+fn assert_replays_do_not_draw(bool_first: bool, explored: &[usize]) {
+    let settings = || {
+        let between = if bool_first { 0..=3 } else { 0..=0 };
+        (0..=3).flat_map(move |before| {
+            between
+                .clone()
+                .flat_map(move |mid| (0..=3).map(move |after| [before, mid, after]))
+        })
+    };
+    assert!(
+        settings().any(|sched| modelled_x_order(bool_first, sched, false) == explored),
+        "{:?} matches no order in which replays do not draw from the rng",
+        explored
+    );
+    assert!(
+        !settings().any(|sched| modelled_x_order(bool_first, sched, true) == explored),
+        "{:?} matches an order in which replays draw from the rng",
+        explored
+    );
 }
 
 #[test]
 fn test_nondet_range_replay_does_not_draw_from_the_seeded_rng() {
-    // The seeded rng must advance once for the initial value of a handled
-    // choice and once per forward revisit, but not when a choice is replayed
-    // (here, x is replayed in every execution after the first). Rebuild the
-    // expected order with the same rng and the same draws, picking each next
-    // value by index among the untried values (ascending at first) and
-    // removing it with `swap_remove`, as the choice label does.
-    use rand::{RngExt, SeedableRng};
-    let mut rng = rand_pcg::Pcg64Mcg::seed_from_u64(42);
-    let init = rng.random_range(0..=9usize);
-    let mut expected = vec![init];
-    let mut untried: Vec<usize> = (0..10).filter(|&v| v != init).collect();
-    while !untried.is_empty() {
-        let idx = rng.random_range(0..untried.len());
-        expected.push(untried.swap_remove(idx));
-    }
+    // Under Arbitrary, x must not draw when it is replayed, which it is in
+    // every execution after the first.
+    let explored = explored_values(arbitrary_with_seed(42), || (0..10usize).nondet());
+    assert_eq!(explored.len(), 10);
+    assert_replays_do_not_draw(false, &explored);
+}
 
-    static VALUES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    verify(Config::builder().with_seed(42).build(), || {
-        let x = (0..10usize).nondet();
-        VALUES.lock().unwrap().push(x);
+#[test]
+fn test_nondet_bool_replay_does_not_draw_from_the_seeded_rng() {
+    // The same for a Boolean, replayed while x explores its values. The
+    // second pass of x also checks that the last pick of the first pass, with
+    // a single value left, did not draw.
+    let explored = explored_values(arbitrary_with_seed(42), || {
+        let _ = <bool>::nondet();
+        (0..10usize).nondet()
     });
-    assert_eq!(*VALUES.lock().unwrap(), expected);
+    assert_eq!(explored.len(), 20);
+    assert_replays_do_not_draw(true, &explored);
+}
+
+#[test]
+fn test_nondet_range_ltr_explores_values_in_ascending_order() {
+    // Under LTR (the default), choices do not draw from the rng, so the order
+    // is the same for every seed.
+    for seed in SEEDS {
+        let config = Config::builder().with_seed(seed).build();
+        assert_eq!(
+            explored_values(config, || (0..20usize).nondet()),
+            (0..20).collect::<Vec<_>>(),
+            "seed {}",
+            seed
+        );
+    }
+}
+
+#[test]
+fn test_nondet_inclusive_range_ltr_explores_values_in_ascending_order() {
+    for seed in SEEDS {
+        let config = Config::builder().with_seed(seed).build();
+        assert_eq!(
+            explored_values(config, || (7..=25usize).nondet()),
+            (7..=25).collect::<Vec<_>>(),
+            "seed {}",
+            seed
+        );
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn test_nondet_bool_ltr_explores_false_then_true() {
+    // All three ways to make a Boolean choice: `<bool>::nondet()`, `nondet()`,
+    // and `named_nondet` without predetermined values.
+    let programs: [(&str, fn() -> bool); 3] = [
+        ("<bool>::nondet()", || <bool>::nondet()),
+        ("nondet()", || nondet()),
+        ("named_nondet", || named_nondet("free_choice")),
+    ];
+    for (name, program) in programs {
+        for seed in SEEDS {
+            let config = Config::builder().with_seed(seed).build();
+            assert_eq!(
+                explored_values(config, program),
+                vec![false, true],
+                "{} with seed {}",
+                name,
+                seed
+            );
+        }
+    }
+}
+
+#[test]
+fn test_nondet_ltr_exploration_does_not_depend_on_the_seed() {
+    // Booleans and ranges, in two threads: the whole sequence of executions is
+    // the same for every seed.
+    fn program() -> (bool, usize, bool) {
+        let h = thread::spawn(|| (<bool>::nondet(), (3..6usize).nondet()));
+        let c = <bool>::nondet();
+        let (a, b) = h.join().unwrap();
+        (a, b, c)
+    }
+    let first = explored_values(Config::builder().with_seed(SEEDS[0]).build(), program);
+    assert_eq!(first.len(), 2 * 3 * 2);
+    assert_eq!(first[0], (false, 3, false));
+    for seed in &SEEDS[1..] {
+        let config = Config::builder().with_seed(*seed).build();
+        assert_eq!(explored_values(config, program), first, "seed {}", seed);
+    }
+}
+
+#[test]
+fn test_nondet_bool_arbitrary_first_value_depends_on_the_seed() {
+    let mut first_values = Vec::new();
+    for seed in 0..20 {
+        let explored = explored_values(arbitrary_with_seed(seed), || <bool>::nondet());
+        assert_eq!(explored.len(), 2, "seed {}", seed);
+        assert_ne!(explored[0], explored[1], "seed {}", seed);
+        first_values.push(explored[0]);
+    }
+    assert!(
+        first_values.contains(&false) && first_values.contains(&true),
+        "first values over seeds 0..20: {:?}",
+        first_values
+    );
+}
+
+#[test]
+fn test_nondet_arbitrary_order_is_reproducible_for_a_seed() {
+    fn program() -> (bool, usize, bool) {
+        let a = <bool>::nondet();
+        let b = (0..5usize).nondet();
+        (a, b, <bool>::nondet())
+    }
+    for seed in 0..20 {
+        let first = explored_values(arbitrary_with_seed(seed), program);
+        assert_eq!(first.len(), 2 * 5 * 2, "seed {}", seed);
+        assert_eq!(
+            explored_values(arbitrary_with_seed(seed), program),
+            first,
+            "seed {}",
+            seed
+        );
+    }
 }
