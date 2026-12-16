@@ -523,14 +523,15 @@ fn interleaving_only_for_the_violation() {
                         let _: u32 = recv_msg_block();
                     })
                     .unwrap();
-                // Explored in this order: not a (the waiter blocks: two blocked executions),
-                // a and b (complete), a and not b (the failure).
+                // Explored in this order (LTR tries false before true): not a (the waiter
+                // blocks: two blocked executions), a and not b (complete), a and b (the
+                // failure).
                 let a = crate::nondet();
                 if a {
                     send_msg(waiter.thread().id(), 1u32);
                 }
                 let b = crate::nondet();
-                crate::assert(!a || b);
+                crate::assert(!a || !b);
             });
         }));
         assert!(result.is_err(), "the program was expected to fail");
