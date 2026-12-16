@@ -27,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use crate::msg::Message;
+use crate::parallel_verify::ParallelFailure;
 use crate::thread::{main_thread_id, ThreadId};
 use crate::trace_print::{ChannelMark, Failure, FailureReport, Mark, ThreadKind};
 
@@ -151,6 +152,13 @@ pub(crate) struct Must {
     max_graph_events: usize,
     // Set once the graph of the current failure has been printed.
     failure_printed: std::cell::Cell<bool>,
+    // The failure state shared by the workers of a parallel exploration. None outside
+    // parallel exploration (sequential verify, replay).
+    parallel_failure: Option<Arc<ParallelFailure>>,
+    // This worker's claim on the parallel failure: None until it finds a failure, then
+    // whether it was the first worker to find one. Kept so that a failure reported twice
+    // (from the panic hook and from a catch site) claims only once.
+    failure_claim: Option<bool>,
 }
 
 impl Must {
@@ -189,6 +197,8 @@ impl Must {
             global_named_choices: HashMap::new(),
             max_graph_events: 0,
             failure_printed: std::cell::Cell::new(false),
+            parallel_failure: None,
+            failure_claim: None,
         }
     }
 
@@ -354,6 +364,39 @@ impl Must {
         // Note: frozen_thread_index_map, thread_index_map, next_thread_index,
         // config, rng are intentionally NOT reset — they are either set
         // explicitly by the caller (frozen map) or persist across tasks.
+        // parallel_failure and failure_claim are set by join_parallel_exploration.
+    }
+
+    /// Makes this Must a worker of a parallel exploration: its failures claim `failure`,
+    /// and it stops exploring once a worker has panicked.
+    pub(crate) fn join_parallel_exploration(&mut self, failure: Arc<ParallelFailure>) {
+        self.parallel_failure = Some(failure);
+        self.failure_claim = None;
+    }
+
+    /// See the `failure_claim` field.
+    pub(crate) fn failure_claim(&self) -> Option<bool> {
+        self.failure_claim
+    }
+
+    /// Returns whether this worker may write the error trace: always outside parallel
+    /// exploration, otherwise only if it is the first worker to find a failure.
+    /// Claims at most once per worker.
+    fn claim_failure(&mut self) -> bool {
+        let Some(failure) = &self.parallel_failure else {
+            return true;
+        };
+        if let Some(won) = self.failure_claim {
+            return won;
+        }
+        let won = failure.claim();
+        self.failure_claim = Some(won);
+        if !won {
+            println!(
+                "Another worker found a failure first, so the trace of this failure is not written."
+            );
+        }
+        won
     }
 
     /// Drain only the saved states (not current). Returns them as work items.
@@ -400,6 +443,12 @@ impl Must {
     /// Extract the replay information from a failing execution
     pub(crate) fn store_replay_information(&mut self, pos: Option<Event>) {
         println!("Random schedule seed: {:?}.", self.config().seed);
+
+        // In parallel exploration, only the first worker to find a failure writes the
+        // trace, and its failure is the one reported.
+        if !self.claim_failure() {
+            return;
+        }
 
         if !self.replay_info.error_found() {
             let sorted_error_graph = self.current.graph.top_sort(pos);
@@ -1339,6 +1388,15 @@ impl Must {
             if Self::should_report(num_total) {
                 println!("{}", progress_desc);
             }
+        }
+
+        if self
+            .parallel_failure
+            .as_ref()
+            .is_some_and(|failure| failure.is_stopped())
+        {
+            println!("Stopping this worker because another worker failed.");
+            return true; // done
         }
 
         if let Some(n) = self.config.max_iterations {

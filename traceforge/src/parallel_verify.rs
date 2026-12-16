@@ -1,9 +1,10 @@
-use std::cell::RefCell;
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -27,6 +28,142 @@ type FrozenMap = Option<HashMap<String, HashMap<Vec<u32>, usize>>>;
 /// These are produced by `drain_saved_states()` and distributed to rayon tasks.
 type QueueWorkItem = (ExecutionGraph, BTreeMap<usize, Vec<RevisitEnum>>);
 
+type PanicPayload = Box<dyn Any + Send>;
+
+// =============================================================================
+// Failures shared by all workers
+// =============================================================================
+
+/// What the workers of one parallel exploration share about failures.
+///
+/// The first worker to find a failure claims it with [`ParallelFailure::claim`],
+/// which `Must::store_replay_information` calls on the failing thread before the
+/// panic unwinds. Only that worker writes the error trace, and its panic is the one
+/// `verify_partitioned_rayon` re-raises, so the reported failure is the one whose
+/// trace is in the file.
+///
+/// Every panic that reaches a worker's catch site sets the stop flag, and then all
+/// workers stop within one execution. A claim alone does not, because it is not
+/// always followed by a panic: `traceforge::assert` with `keep_going_after_error`
+/// records the failure and continues, as sequential exploration does.
+///
+/// Nothing is written to this struct until a failure is found, so the check after
+/// each execution stays a cache hit (see [`StopFlag`]).
+pub(crate) struct ParallelFailure {
+    stop: StopFlag,
+    claimed: AtomicBool,
+    /// The panic of the worker that claimed the failure.
+    winner_panic: Mutex<Option<PanicPayload>>,
+    /// The first other panic: one from a worker that claimed nothing (for example an
+    /// internal error outside an execution), or from a worker that lost the claim.
+    /// Re-raised only if the winner's panic never arrives.
+    other_panic: Mutex<Option<PanicPayload>>,
+}
+
+/// The stop flag, alone in a 128-byte block (two cache lines, for CPUs that
+/// prefetch lines in pairs). Otherwise writes next to it, such as the reference
+/// counts of the `Arc<ParallelFailure>`, which change whenever a task is spawned,
+/// would make the next per-execution check in every worker a cache miss.
+#[repr(align(128))]
+struct StopFlag(AtomicBool);
+
+const _: () = assert!(
+    std::mem::align_of::<StopFlag>() == 128 && std::mem::size_of::<StopFlag>() == 128
+);
+
+impl ParallelFailure {
+    fn new() -> Self {
+        Self {
+            stop: StopFlag(AtomicBool::new(false)),
+            claimed: AtomicBool::new(false),
+            winner_panic: Mutex::new(None),
+            other_panic: Mutex::new(None),
+        }
+    }
+
+    /// Claims the failure. Returns true for the first caller only.
+    pub(crate) fn claim(&self) -> bool {
+        self.claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// True once a worker has panicked. Called after every execution, so a single
+    /// relaxed load: seeing the flag one execution late is harmless.
+    #[inline]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stop.0.load(Ordering::Relaxed)
+    }
+
+    /// Keeps a worker's panic for re-raising, and stops all workers.
+    fn record_panic(&self, payload: PanicPayload, won_claim: bool) {
+        let slot = if won_claim {
+            &self.winner_panic
+        } else {
+            &self.other_panic
+        };
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(payload);
+        }
+        drop(slot);
+        // Relaxed is enough: the payload is read after pool.scope returns, and
+        // rayon's join orders that read after this write.
+        self.stop.0.store(true, Ordering::Relaxed);
+    }
+
+    fn take_winner_panic(&self) -> Option<PanicPayload> {
+        self.winner_panic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn take_other_panic(&self) -> Option<PanicPayload> {
+        self.other_panic
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+}
+
+fn panic_message(payload: &PanicPayload) -> String {
+    if let Some(&s) = payload.downcast_ref::<&str>() {
+        s.to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        format!("{:?}", payload)
+    }
+}
+
+/// Handles a panic caught around a worker's exploration loop: prints it, keeps its
+/// payload for re-raising, and stops all workers.
+fn handle_worker_panic(
+    failure: &ParallelFailure,
+    must: &Rc<RefCell<Must>>,
+    worker: &str,
+    payload: PanicPayload,
+) {
+    let claim = must.try_borrow().ok().and_then(|m| m.failure_claim());
+    eprintln!("\n!!! PANIC in rayon worker {} !!!", worker);
+    eprintln!("Panic message: {}", panic_message(&payload));
+    match claim {
+        Some(true) => {
+            eprintln!("This worker found the first failure. All workers will stop.\n")
+        }
+        Some(false) => eprintln!(
+            "Another worker found a failure first, so this failure is not re-raised \
+             and its trace is not written. All workers will stop.\n"
+        ),
+        None => eprintln!(
+            "This panic was not recorded as a failure, so no trace was written for it. \
+             All workers will stop.\n"
+        ),
+    }
+    failure.record_panic(payload, claim == Some(true));
+}
+
 // =============================================================================
 // Public entry point
 // =============================================================================
@@ -49,6 +186,13 @@ type QueueWorkItem = (ExecutionGraph, BTreeMap<usize, Vec<RevisitEnum>>);
 ///    spawning new tasks for any saved states it produces.
 /// 6. When all tasks exhaust their revisit queues, the scope exits and
 ///    statistics are aggregated.
+///
+/// # Failures
+///
+/// Exploration stops at the first failure, as sequential exploration does. Only
+/// the first worker to find a failure writes the error trace, and its panic is
+/// re-raised after the summary. The other workers stop within one execution, so
+/// the execution counts in the summary are partial.
 ///
 /// # Memory management
 ///
@@ -78,8 +222,7 @@ where
     );
 
     let results = Arc::new(Mutex::new(Vec::new()));
-    let first_panic: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>> =
-        Arc::new(Mutex::new(None));
+    let failure = Arc::new(ParallelFailure::new());
 
     // Temporary Must for running end-of-exploration callbacks (not used for exploration itself)
     let must = Rc::new(RefCell::new(Must::new(conf.clone(), false)));
@@ -91,8 +234,9 @@ where
 
     // All exploration happens inside this scope. Rayon guarantees that all
     // spawned tasks complete before the scope exits.
-    // Wrap with catch_unwind so that a panic from any rayon task does not
-    // prevent the final summary from being printed.
+    // The root worker and every task catch their own panics. This catch_unwind
+    // is a fallback for a panic outside their exploration loops, so that it does
+    // not prevent the final summary from being printed.
     let scope_result = catch_unwind(AssertUnwindSafe(|| {
         pool.scope(|s| {
             explore_workers_revisit_queue_rayon(
@@ -101,23 +245,14 @@ where
                 f.clone(),
                 actual_pool_size,
                 results.clone(),
-                first_panic.clone(),
+                failure.clone(),
             );
         });
     }));
 
     if let Err(ref e) = scope_result {
-        // Extract a human-readable panic message from the payload
-        let panic_msg = if let Some(&s) = e.downcast_ref::<&str>() {
-            s.to_string()
-        } else if let Some(s) = e.downcast_ref::<String>() {
-            s.clone()
-        } else {
-            format!("{:?}", e)
-        };
-
         eprintln!("\n!!! PANIC in rayon scope !!!");
-        eprintln!("Panic message: {}", panic_msg);
+        eprintln!("Panic message: {}", panic_message(e));
         eprintln!("Final results will still be printed below.\n");
     }
 
@@ -143,12 +278,25 @@ where
         total_execs, total_stats.execs, total_stats.block
     );
     println!("Max graph events: {}", total_stats.max_graph_events);
+    let winner_panic = failure.take_winner_panic();
+    if failure.is_stopped() {
+        println!(
+            "Exploration stopped early because of a failure: these counts cover only \
+             the executions run before the workers stopped."
+        );
+        if let (Some(_), Some(path)) = (&winner_panic, &conf.error_trace_file) {
+            println!("The trace of the reported failure was written to {}", path);
+        }
+    }
     println!("=============================================\n");
 
-    // Re-raise a panic after cleanup so CI sees a non-zero exit code: the first rayon task's,
-    // or else the root worker's (caught around the scope).
-    let task_panic = first_panic.lock().unwrap().take();
-    if let Some(payload) = task_panic.or(scope_result.err()) {
+    // Re-raise a panic after cleanup so CI sees a non-zero exit code. Prefer the
+    // panic of the worker that claimed the failure, whose trace is in the error
+    // trace file. Otherwise re-raise the first other panic.
+    if let Some(payload) = winner_panic
+        .or_else(|| failure.take_other_panic())
+        .or(scope_result.err())
+    {
         std::panic::resume_unwind(payload);
     }
 
@@ -182,7 +330,7 @@ fn explore_workers_revisit_queue_rayon<'scope, F>(
     f: Arc<F>,
     num_workers: usize,
     results: Arc<Mutex<Vec<(String, Stats)>>>,
-    first_panic: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
+    failure: Arc<ParallelFailure>,
 ) where
     F: Fn() + Send + Sync + 'static,
 {
@@ -195,95 +343,114 @@ fn explore_workers_revisit_queue_rayon<'scope, F>(
         frozen_map: Mutex::new(None),
     });
 
-    // --- Phase 1: Root exploration to seed work items ---
-
     let must = Rc::new(RefCell::new(Must::new((*conf).clone(), false)));
+    must.borrow_mut().join_parallel_exploration(failure.clone());
     Must::set_current(Some(must.clone()));
-
-    // Run the warmup executions. This populates the execution graph
-    // and generates backward revisits (saved states) that become work items.
     let root_pool = ContinuationPool::new();
-    must.borrow_mut().config.max_iterations = Some(warmup as u64);
-    explore_with_pool(&must, &f, &root_pool);
+    let root_start = Cell::new(Instant::now());
 
-    // Freeze the thread index mapping so all tasks use consistent indices.
-    // This must happen after the first exploration which builds the mapping.
-    *metrics.frozen_map.lock().unwrap() = must.borrow().frozen_thread_index_map.clone();
+    // Catch the root's panics as rayon_queue_task does, so that a root failure
+    // stops the other workers at once (uncaught, the panic would reach the scope
+    // only after every spawned task finished) and the root's stats are recorded.
+    let explore_result = catch_unwind(AssertUnwindSafe(|| {
+        // --- Phase 1: Root exploration to seed work items ---
 
-    // Warn if predetermined choices have entries that were not assigned to any thread
-    // during warmup. This means the warmup didn't discover all expected threads.
-    {
-        let must_ref = must.borrow();
-        let frozen = must_ref.frozen_thread_index_map.as_ref();
-        for (name, thread_choices) in &must_ref.config.predetermined_choices {
-            let assigned_count = frozen
-                .and_then(|fm| fm.get(name))
-                .map(|m| m.len())
-                .unwrap_or(0);
-            if thread_choices.len() > assigned_count {
-                println!(
-                    "WARNING: Choice '{}' has {} predetermined thread entries \
-                     but only {} threads were assigned during warmup. \
-                     {} entries will have no effect.",
-                    name,
-                    thread_choices.len(),
-                    assigned_count,
-                    thread_choices.len() - assigned_count,
-                );
-            }
-        }
-    }
-
-    // --- Phase 2: Distribute initial work items ---
-
-    // drain_saved_states() returns (graph, rqueue) pairs from backward revisits.
-    // These are the branching points that need to be explored in parallel.
-    let saved = must.borrow_mut().drain_saved_states();
-    let items = filter_nonempty_work_items(saved);
-    let total_revisits: usize = items
-        .iter()
-        .map(|(_, rq)| rq.values().map(|v| v.len()).sum::<usize>())
-        .sum();
-    println!(
-        "\nRevisitQueueRayon: root seeded {} items ({} revisits), batch_size={}, {} workers",
-        items.len(),
-        total_revisits,
-        batch_size,
-        num_workers,
-    );
-    println!("RevisitQueueRayon per-worker stats:");
-
-    spawn_batched_tasks(
-        scope, items, &conf, &f, &metrics, &results, &first_panic, interval, batch_size,
-    );
-
-    // --- Phase 3: Root continues exploring locally ---
-    // The root keeps its current state (not drained) and loops: revisit →
-    // explore → drain → spawn tasks, until its revisit queue is exhausted.
-
-    let root_start = Instant::now();
-    loop {
-        if must.borrow().current_rqueue_empty() {
-            break;
-        }
-        if !must.borrow_mut().try_revisit() {
-            break;
-        }
-
-        let execs_so_far = {
-            let s = must.borrow().stats();
-            (s.execs + s.block) as u64
-        };
-        must.borrow_mut().config.max_iterations = Some(execs_so_far + interval as u64);
-
+        // Run the warmup executions. This populates the execution graph
+        // and generates backward revisits (saved states) that become work items.
+        must.borrow_mut().config.max_iterations = Some(warmup as u64);
         explore_with_pool(&must, &f, &root_pool);
 
-        // After each interval, drain saved states and distribute as new tasks
+        // Freeze the thread index mapping so all tasks use consistent indices.
+        // This must happen after the first exploration which builds the mapping.
+        *metrics.frozen_map.lock().unwrap() = must.borrow().frozen_thread_index_map.clone();
+
+        // Warn if predetermined choices have entries that were not assigned to any thread
+        // during warmup. This means the warmup didn't discover all expected threads.
+        {
+            let must_ref = must.borrow();
+            let frozen = must_ref.frozen_thread_index_map.as_ref();
+            for (name, thread_choices) in &must_ref.config.predetermined_choices {
+                let assigned_count = frozen
+                    .and_then(|fm| fm.get(name))
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if thread_choices.len() > assigned_count {
+                    println!(
+                        "WARNING: Choice '{}' has {} predetermined thread entries \
+                         but only {} threads were assigned during warmup. \
+                         {} entries will have no effect.",
+                        name,
+                        thread_choices.len(),
+                        assigned_count,
+                        thread_choices.len() - assigned_count,
+                    );
+                }
+            }
+        }
+
+        // --- Phase 2: Distribute initial work items ---
+
+        // drain_saved_states() returns (graph, rqueue) pairs from backward revisits.
+        // These are the branching points that need to be explored in parallel.
         let saved = must.borrow_mut().drain_saved_states();
-        let surplus = filter_nonempty_work_items(saved);
-        spawn_batched_tasks(
-            scope, surplus, &conf, &f, &metrics, &results, &first_panic, interval, batch_size,
+        let items = filter_nonempty_work_items(saved);
+        let total_revisits: usize = items
+            .iter()
+            .map(|(_, rq)| rq.values().map(|v| v.len()).sum::<usize>())
+            .sum();
+        println!(
+            "\nRevisitQueueRayon: root seeded {} items ({} revisits), batch_size={}, {} workers",
+            items.len(),
+            total_revisits,
+            batch_size,
+            num_workers,
         );
+        println!("RevisitQueueRayon per-worker stats:");
+
+        spawn_batched_tasks(
+            scope, items, &conf, &f, &metrics, &results, &failure, interval, batch_size,
+        );
+
+        // --- Phase 3: Root continues exploring locally ---
+        // The root keeps its current state (not drained) and loops: revisit →
+        // explore → drain → spawn tasks, until its revisit queue is exhausted
+        // or a worker panics.
+
+        root_start.set(Instant::now());
+        loop {
+            if failure.is_stopped() {
+                break;
+            }
+            if must.borrow().current_rqueue_empty() {
+                break;
+            }
+            if !must.borrow_mut().try_revisit() {
+                break;
+            }
+
+            let execs_so_far = {
+                let s = must.borrow().stats();
+                (s.execs + s.block) as u64
+            };
+            must.borrow_mut().config.max_iterations = Some(execs_so_far + interval as u64);
+
+            explore_with_pool(&must, &f, &root_pool);
+
+            if failure.is_stopped() {
+                break;
+            }
+
+            // After each interval, drain saved states and distribute as new tasks
+            let saved = must.borrow_mut().drain_saved_states();
+            let surplus = filter_nonempty_work_items(saved);
+            spawn_batched_tasks(
+                scope, surplus, &conf, &f, &metrics, &results, &failure, interval, batch_size,
+            );
+        }
+    }));
+
+    if let Err(e) = explore_result {
+        handle_worker_panic(&failure, &must, "root", e);
     }
 
     // Free root pool stacks now that root is done exploring
@@ -296,7 +463,7 @@ fn explore_workers_revisit_queue_rayon<'scope, F>(
         println!(
             "  root: {} execs, {:.1}s, max_graph_events={}",
             root_execs,
-            root_start.elapsed().as_secs_f64(),
+            root_start.get().elapsed().as_secs_f64(),
             root_stats.max_graph_events,
         );
     }
@@ -329,13 +496,14 @@ thread_local! {
 /// A single rayon task: the recursive building block of parallel exploration.
 ///
 /// Each task:
-/// 1. Acquires a Must instance (from thread-local cache or freshly allocated).
-/// 2. Restores the frozen thread index mapping for consistent named_nondet.
-/// 3. Loads its batch of (graph, rqueue) pairs as a state stack.
-/// 4. Loops: pick a revisit → explore for `interval` executions → drain
+/// 1. Returns at once if a worker has already panicked.
+/// 2. Acquires a Must instance (from thread-local cache or freshly allocated).
+/// 3. Restores the frozen thread index mapping for consistent named_nondet.
+/// 4. Loads its batch of (graph, rqueue) pairs as a state stack.
+/// 5. Loops: pick a revisit → explore for `interval` executions → drain
 ///    saved states → spawn new rayon tasks for them.
-/// 5. When the revisit queue is exhausted, records stats and returns the
-///    Must instance to the thread-local cache.
+/// 6. When the revisit queue is exhausted or a worker panics, records stats
+///    and returns the Must instance to the thread-local cache.
 ///
 /// This creates a recursive work-stealing tree: each task can spawn children,
 /// and rayon handles scheduling and load balancing across pool threads.
@@ -346,13 +514,18 @@ fn rayon_queue_task<'scope, F>(
     f: &Arc<F>,
     metrics: &Arc<RayonQueueMetrics>,
     results: &Arc<Mutex<Vec<(String, Stats)>>>,
-    first_panic: &Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
+    failure: &Arc<ParallelFailure>,
     interval: usize,
     batch_size: usize,
     task_id: usize,
 ) where
     F: Fn() + Send + Sync + 'static,
 {
+    // A worker has panicked: drop this batch unexplored.
+    if failure.is_stopped() {
+        return;
+    }
+
     // --- Setup: acquire and configure Must + ContinuationPool ---
 
     let must = RAYON_CACHED_MUST.with(|cached| {
@@ -362,6 +535,7 @@ fn rayon_queue_task<'scope, F>(
     });
     // Clear accumulated state from previous task on this thread
     must.borrow_mut().reset_for_reuse();
+    must.borrow_mut().join_parallel_exploration(failure.clone());
     Must::set_current(Some(must.clone()));
 
     // Reuse cached pool to avoid mmap/munmap overhead between explore() calls.
@@ -382,9 +556,14 @@ fn rayon_queue_task<'scope, F>(
     // --- Explore loop ---
     // Wrap with catch_unwind so that a panic in one task does not propagate
     // to the rayon scope (which would cause pool.scope() to re-panic and
-    // prevent the final summary from being printed).
+    // prevent the final summary from being printed). The panic is kept in
+    // `failure` and re-raised after the summary.
     let explore_result = catch_unwind(AssertUnwindSafe(|| {
         loop {
+            if failure.is_stopped() {
+                break;
+            }
+
             // try_revisit() picks the next revisit from the current state's queue.
             // If the current queue is empty, it pops from the saved state stack.
             // Returns false when all revisits are exhausted.
@@ -400,6 +579,10 @@ fn rayon_queue_task<'scope, F>(
             must.borrow_mut().config.max_iterations = Some(execs_so_far + interval as u64);
 
             explore_with_pool(&must, f, &cont_pool);
+
+            if failure.is_stopped() {
+                break;
+            }
 
             // Drain saved states produced by backward revisits during this
             // interval. These are new branching points to explore. Distribute
@@ -419,7 +602,7 @@ fn rayon_queue_task<'scope, F>(
             }
 
             spawn_batched_tasks(
-                scope, surplus_items, conf, f, metrics, results, first_panic, interval, batch_size,
+                scope, surplus_items, conf, f, metrics, results, failure, interval, batch_size,
             );
 
             // If current state has no more revisits, the next try_revisit()
@@ -431,24 +614,7 @@ fn rayon_queue_task<'scope, F>(
     }));
 
     if let Err(e) = explore_result {
-        // Extract a human-readable panic message from the payload
-        let panic_msg = if let Some(&s) = e.downcast_ref::<&str>() {
-            s.to_string()
-        } else if let Some(s) = e.downcast_ref::<String>() {
-            s.clone()
-        } else {
-            format!("{:?}", e)
-        };
-
-        eprintln!("\n!!! PANIC in rayon task rt{} !!!", task_id);
-        eprintln!("Panic message: {}", panic_msg);
-        eprintln!("This worker will terminate but other workers will continue.\n");
-
-        // Store the first panic so it can be re-raised after cleanup
-        let mut guard = first_panic.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(e);
-        }
+        handle_worker_panic(failure, &must, &format!("rt{}", task_id), e);
     }
 
     // --- Teardown: record stats and return Must + pool to caches ---
@@ -476,6 +642,7 @@ fn rayon_queue_task<'scope, F>(
 /// Consumes `items` by value (moves, not clones) to avoid duplicating
 /// ExecutionGraph data. Each batch becomes a separate rayon task that
 /// will be scheduled via work-stealing across the thread pool.
+/// Spawns nothing once a worker has panicked.
 fn spawn_batched_tasks<'scope, F>(
     scope: &rayon::Scope<'scope>,
     items: Vec<QueueWorkItem>,
@@ -483,13 +650,13 @@ fn spawn_batched_tasks<'scope, F>(
     f: &Arc<F>,
     metrics: &Arc<RayonQueueMetrics>,
     results: &Arc<Mutex<Vec<(String, Stats)>>>,
-    first_panic: &Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
+    failure: &Arc<ParallelFailure>,
     interval: usize,
     batch_size: usize,
 ) where
     F: Fn() + Send + Sync + 'static,
 {
-    if items.is_empty() {
+    if items.is_empty() || failure.is_stopped() {
         return;
     }
     let mut iter = items.into_iter().peekable();
@@ -499,12 +666,12 @@ fn spawn_batched_tasks<'scope, F>(
         let f = f.clone();
         let results = results.clone();
         let metrics = metrics.clone();
-        let first_panic = first_panic.clone();
+        let failure = failure.clone();
         let child_id = metrics.total_spawned.fetch_add(1, Ordering::Relaxed);
 
         scope.spawn(move |s| {
             rayon_queue_task(
-                s, batch, &conf, &f, &metrics, &results, &first_panic, interval, batch_size,
+                s, batch, &conf, &f, &metrics, &results, &failure, interval, batch_size,
                 child_id,
             );
         });
