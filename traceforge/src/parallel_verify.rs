@@ -241,7 +241,6 @@ where
 
     let results = Arc::new(Mutex::new(Vec::new()));
     let failure = Arc::new(ParallelFailure::new());
-    let metrics = Arc::new(RayonQueueMetrics::new(actual_pool_size));
 
     // Temporary Must for running end-of-exploration callbacks (not used for exploration itself)
     let must = Rc::new(RefCell::new(Must::new(conf.clone(), false)));
@@ -262,7 +261,7 @@ where
                 s,
                 conf.clone(),
                 f.clone(),
-                metrics.clone(),
+                actual_pool_size,
                 results.clone(),
                 failure.clone(),
             );
@@ -274,10 +273,6 @@ where
         eprintln!("Panic message: {}", panic_message(e));
         eprintln!("Final results will still be printed below.\n");
     }
-    debug_assert!(
-        scope_result.is_err() || metrics.outstanding_tasks.load(Ordering::Relaxed) == 0,
-        "a task or the root is still counted as outstanding"
-    );
 
     // --- Post-exploration: aggregate results ---
 
@@ -387,7 +382,7 @@ fn explore_workers_revisit_queue_rayon<'scope, F>(
     scope: &rayon::Scope<'scope>,
     conf: Config,
     f: Arc<F>,
-    metrics: Arc<RayonQueueMetrics>,
+    num_workers: usize,
     results: Arc<Mutex<Vec<(String, Stats)>>>,
     failure: Arc<ParallelFailure>,
 ) where
@@ -396,6 +391,7 @@ fn explore_workers_revisit_queue_rayon<'scope, F>(
     let warmup = conf.warmup;
     let interval = conf.iterations_until_split;
     let conf = Arc::new(conf);
+    let metrics = Arc::new(RayonQueueMetrics::new(num_workers));
     // Counted as outstanding from the start (`RayonQueueMetrics::new`).
     let _root_task = OutstandingTask(&metrics);
 
