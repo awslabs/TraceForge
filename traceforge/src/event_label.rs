@@ -1289,6 +1289,11 @@ impl Sample {
         &self.current
     }
 
+    /// The number of values not explored yet.
+    pub(crate) fn remaining(&self) -> usize {
+        self.samples.len()
+    }
+
     pub(crate) fn next(&mut self) -> bool {
         let v = self.samples.pop();
         match v {

@@ -1040,15 +1040,11 @@ impl Must {
 
         assert!(max_samples > 0);
 
-        let mut it = self.rng.clone().sample_iter(distr);
-        let first = it.next().unwrap();
-        let rest = if max_samples == 1 {
-            vec![]
-        } else {
-            it.take(max_samples - 2)
-                .map(|val| serde_json::to_value(val).unwrap())
-                .collect::<Vec<serde_json::Value>>()
-        };
+        // Drawing from the rng itself, not a copy, so that every sample draws its own values.
+        let first = distr.sample(&mut self.rng);
+        let rest = (1..max_samples)
+            .map(|_| serde_json::to_value(distr.sample(&mut self.rng)).unwrap())
+            .collect::<Vec<serde_json::Value>>();
         let l = LabelEnum::Sample(Sample::new(
             pos,
             serde_json::to_value(first.clone()).unwrap(),
@@ -1348,6 +1344,15 @@ impl Must {
     /// the ability to call into Must model code (the monitor on_stop) while
     /// not holding a reference to entire Must object.
     pub(crate) fn complete_execution(must: &Rc<RefCell<Must>>) -> bool {
+        if Must::finish_execution(must) {
+            return true; // no more executions.
+        }
+        !must.borrow_mut().try_revisit()
+    }
+
+    /// The part of `complete_execution` that ends the current execution
+    /// without moving to the next one. Returns true if exploration must stop.
+    pub(crate) fn finish_execution(must: &Rc<RefCell<Must>>) -> bool {
         let maybe_block = must.borrow_mut().check_blocked();
         let exceeded_max_executions = must.borrow_mut().record_ending_telemetry(&maybe_block);
 
@@ -1364,11 +1369,11 @@ impl Must {
         must.borrow_mut().call_telemetry_after(&condition);
 
         if exceeded_max_executions {
-            return true; // no more executions.
+            return true;
         }
 
         must.borrow_mut().unstop();
-        !must.borrow_mut().try_revisit()
+        false
     }
 
     fn record_ending_telemetry(&mut self, maybe_block: &Option<BlockType>) -> bool {
@@ -2178,8 +2183,9 @@ impl Must {
             }
             LabelEnum::Sample(sample) => {
                 let more = sample.next();
-                if more {
-                    // we have not reached the end yet, so set another revisit
+                debug_assert!(more, "a sample revisit with no values left");
+                if sample.remaining() > 0 {
+                    // Values are left after this one, so set another revisit.
                     push_worklist(
                         &mut self.current.rqueue,
                         stamp,

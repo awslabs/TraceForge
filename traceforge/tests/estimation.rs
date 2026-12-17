@@ -17,6 +17,30 @@ fn sample_basic() {
     println!("Stats: {} {}", stats.execs, stats.block);
     assert_eq!(stats.execs, n);
 }
+/// `sample(d, n)` explores `n` values, each in one execution, and each call to `sample` draws
+/// its own values.
+#[test]
+fn sample_draws_distinct_values() {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    static VALUES: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+    let stats = traceforge::verify(Config::builder().with_seed(1).build(), || {
+        let a: u32 = traceforge::sample(Uniform::new(0, 1_000_000).unwrap(), 3);
+        let b: u32 = traceforge::sample(Uniform::new(0, 1_000_000).unwrap(), 3);
+        VALUES.lock().unwrap().push((a, b));
+    });
+    let values = VALUES.lock().unwrap().clone();
+    assert_eq!(stats.execs, 9);
+    let firsts: HashSet<u32> = values.iter().map(|&(a, _)| a).collect();
+    assert_eq!(firsts.len(), 3, "the first sample repeats a value: {values:?}");
+    let pairs: HashSet<(u32, u32)> = values.iter().copied().collect();
+    assert_eq!(pairs.len(), 9, "an execution repeats a pair: {values:?}");
+    assert!(
+        values.iter().all(|(a, b)| a != b),
+        "the two samples draw the same values: {values:?}"
+    );
+}
+
 #[test]
 fn sample_with_nondet_choice() {
     let n = 10;

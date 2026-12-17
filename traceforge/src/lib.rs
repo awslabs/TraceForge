@@ -5,6 +5,8 @@ pub mod coverage;
 pub use coverage::{CoverageInfo, ExecutionId};
 pub mod parallel_verify;
 pub use parallel_verify::verify_partitioned_rayon;
+mod estimation;
+pub use estimation::{estimate, stochastic_estimate, Estimate};
 
 mod event;
 mod event_label;
