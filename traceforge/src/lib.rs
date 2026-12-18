@@ -134,15 +134,6 @@ impl Default for BranchingStrategy {
     }
 }
 
-/// Available TraceForge modes. These are not set directly
-/// by the user, but rather by the way TraceForge is called
-/// (e.g., [`verify`] vs [`estimate_execs`])
-#[derive(PartialEq, Clone, Copy, Serialize, Deserialize, Debug)]
-pub(crate) enum ExplorationMode {
-    Verification,
-    Estimation,
-}
-
 /// Available consistency models
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum ConsType {
@@ -223,7 +214,6 @@ pub struct Config {
     pub(crate) thread_threshold: u32,
     pub(crate) warnings_as_errors: bool,
     pub(crate) keep_going_after_error: bool,
-    pub(crate) mode: ExplorationMode,
     pub(crate) cons_type: ConsType,
     pub(crate) schedule_policy: SchedulePolicy,
     pub(crate) max_iterations: Option<u64>,
@@ -297,7 +287,6 @@ impl ConfigBuilder {
             thread_threshold: 1000,
             warnings_as_errors: false,
             keep_going_after_error: false,
-            mode: ExplorationMode::Verification,
             cons_type: ConsType::FIFO,
             schedule_policy: SchedulePolicy::LTR,
             max_iterations: None,
@@ -347,18 +336,6 @@ impl ConfigBuilder {
             eprintln!("Cannot use both parallel and partitioned_parallelization modes!");
             std::process::exit(exitcode::CONFIG);
         }
-        self
-    }
-
-    /// Determines TraceForge's running mode:
-    /// Verification is for exhaustive exploration
-    /// Estimation is for Monte Carlo estimation
-    ///
-    /// This is not something a user will set as a parameter.
-    /// Instead, the mode is set by the top level routines `verify` or `estimate`
-    #[allow(dead_code)]
-    pub(crate) fn with_mode(mut self, m: ExplorationMode) -> Self {
-        self.0.mode = m;
         self
     }
 
@@ -779,56 +756,6 @@ where
     must.borrow_mut().load_replay_information(replay_info);
 
     explore(&must, &f);
-}
-
-/// Estimates the number of executions the program needs
-/// in order to be verified
-// The return value can be `Inf` to denote the estimate is too large for a `f64` representation
-//
-pub fn estimate_execs<F>(f: F) -> f64
-where
-    F: Fn() + Send + Sync + 'static,
-{
-    estimate_execs_with_samples(f, 1000)
-}
-
-/// Same as [`estimate_execs`] but with a user-defined number of
-/// samples
-/// The return value can be `Inf` to denote the estimate is too large for a `f64` representation
-pub fn estimate_execs_with_samples<F>(f: F, samples: u128) -> f64
-where
-    F: Fn() + Send + Sync + 'static,
-{
-    assert!(samples > 0);
-
-    estimate_execs_with_config(Config::builder().build(), f, samples)
-}
-
-/// There is no way to write a counterexample file without using this function.
-/// There is a good question though about what name we should offer this to
-/// customers under.
-pub fn estimate_execs_with_config<F>(mut config: Config, f: F, samples: u128) -> f64
-where
-    F: Fn() + Send + Sync + 'static,
-{
-    config.mode = ExplorationMode::Estimation;
-    config.schedule_policy = SchedulePolicy::LTR;
-    config.cons_type = ConsType::FIFO;
-
-    let f = Arc::new(f);
-
-    let num_samples = samples;
-    let mut estimate_sum: f64 = 0.0;
-    let mut nb_executions = 0;
-    for _ in 0..num_samples {
-        let must = Rc::new(RefCell::new(Must::new(config.clone(), false)));
-        explore(&must, &f);
-        estimate_sum += must.borrow().execs_est();
-        let stats = must.borrow().stats();
-        nb_executions += stats.execs + stats.block;
-    }
-    info!("[lib.rs] ESTIMATE ran {} executions", nb_executions);
-    estimate_sum / (num_samples as f64)
 }
 
 fn explore<F>(must: &Rc<RefCell<must::Must>>, f: &Arc<F>)
@@ -1711,8 +1638,8 @@ impl Nondet<usize> for Range<usize> {
     }
 }
 
-/// Provides a sampler from random values
-/// This requires that you are running TraceForge in statistical mode
+/// Draws `max_samples` values from `distr`: `verify` explores an execution with each, and this
+/// returns the value of the current execution.
 #[doc(hidden)]
 pub fn sample<
     T: Clone + std::fmt::Debug + Serialize + for<'a> Deserialize<'a>,

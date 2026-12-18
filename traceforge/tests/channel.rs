@@ -169,6 +169,6 @@ fn channel_s_r() {
 
 #[test]
 fn channel_s_r_estimate() {
-    let stats = traceforge::estimate_execs_with_samples(s_r_scenario, 1_000);
-    println!("Estimated state space size {}", stats);
+    let est = traceforge::estimate(Config::default(), s_r_scenario, 1_000);
+    println!("Estimated state space size {}", est.total());
 }

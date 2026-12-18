@@ -9,7 +9,8 @@ use traceforge::thread::{self, ThreadId};
 use traceforge::*;
 
 /// Prints one line per (budget, trials) pair: the estimate, its error against `exact` if
-/// known, its standard error, and the executions and time it took.
+/// known, its standard error, the time it predicts for a sequential `verify`, and the
+/// executions and time it took.
 fn report<F>(name: &str, config: fn() -> Config, f: F, exact: Option<f64>, runs: &[(usize, usize)])
 where
     F: Fn() + Send + Sync + Clone + 'static,
@@ -21,9 +22,10 @@ where
             format!(" ({:+6.1}%)", (est.total() / x - 1.0) * 100.0)
         });
         println!(
-            "{name}: budget {budget:>3} trials {trials:>5}: estimate {:>14.0}{error}, std error {:>5.1}%, {:>8} executions, {:.2?}",
+            "{name}: budget {budget:>3} trials {trials:>5}: estimate {:>14.0}{error}, std error {:>5.1}%, sequential verify {:.1?}, {:>8} executions, {:.2?}",
             est.total(),
             est.std_error / est.total() * 100.0,
+            est.sequential_verify_time,
             est.executions,
             start.elapsed(),
         );
@@ -223,7 +225,7 @@ fn two_pc_estimates() {
     }
 }
 
-/// The (budget, trials) pairs of the evaluations, and the estimates of each.
+/// The (budget, trials) pairs of the evaluations, and the number of estimates of each.
 const EVALUATION_RUNS: &[(usize, usize)] = &[(1, 1000), (1, 10000), (20, 200), (50, 200), (200, 100)];
 const REPS: usize = 40;
 
@@ -566,5 +568,76 @@ fn rupaxos_evaluation() {
             EVALUATION_RUNS,
             REPS,
         );
+    }
+}
+
+/// How close `sequential_verify_time` is to the time of a sequential `verify`, both with the
+/// threads in a random order, over 10 estimates. `PROGRAM` picks the program:
+/// `2pc7`, `paxos2` or `paxos2-decomposed`. The sequential `verify` of RU-Paxos takes minutes;
+/// `VERIFY_EXECUTIONS` and `VERIFY_SECONDS` give its count and time from an earlier run instead.
+#[test]
+#[ignore]
+fn sequential_verify_time_evaluation() {
+    fn compare<F>(name: &str, f: F, budget: usize, trials: usize)
+    where
+        F: Fn() + Send + Sync + Clone + 'static,
+    {
+        let config = |seed| {
+            Config::builder()
+                .with_cons_type(ConsType::FIFO)
+                .with_policy(SchedulePolicy::Arbitrary)
+                .with_seed(seed)
+                .build()
+        };
+        let (count, seconds) = match std::env::var("VERIFY_SECONDS") {
+            Ok(s) => {
+                let count: f64 = std::env::var("VERIFY_EXECUTIONS")
+                    .expect("VERIFY_EXECUTIONS, with VERIFY_SECONDS")
+                    .parse()
+                    .unwrap();
+                (count, s.parse::<f64>().unwrap())
+            }
+            Err(_) => {
+                let start = Instant::now();
+                let stats = verify(config(1), f.clone());
+                ((stats.execs + stats.block) as f64, start.elapsed().as_secs_f64())
+            }
+        };
+        println!(
+            "{name}: sequential verify: {count} executions in {seconds:.1}s, {:.1} µs per execution",
+            seconds / count * 1e6
+        );
+        let error = |x: f64, of: f64| (x / of - 1.0) * 100.0;
+        for seed in 1..=10 {
+            let start = Instant::now();
+            let est = stochastic_estimate(config(seed), f.clone(), trials, budget);
+            let time = est.sequential_verify_time.as_secs_f64();
+            println!(
+                "  seed {seed:>2}: {:>12.0} executions ({:+4.0}%), {:>6.1} µs per execution ({:+4.0}%), sequential verify {:>7.1}s ({:+4.0}%), estimate took {:.1?}",
+                est.total(),
+                error(est.total(), count),
+                time / est.total() * 1e6,
+                error(time / est.total(), seconds / count),
+                time,
+                error(time, seconds),
+                start.elapsed(),
+            );
+        }
+    }
+    match std::env::var("PROGRAM").expect("PROGRAM=2pc7|paxos2|paxos2-decomposed").as_str() {
+        "2pc7" => compare("2pc n=7", || two_pc(7, false), 1, 10_000),
+        "paxos2" => compare("rupaxos rounds=2", || rupaxos(Paxos::correct(2)), 200, 100),
+        "paxos2-decomposed" => compare(
+            "rupaxos rounds=2 decomposed",
+            || {
+                rupaxos(Paxos {
+                    decompose: true,
+                    ..Paxos::correct(2)
+                })
+            },
+            200,
+            100,
+        ),
+        other => panic!("unknown program {other}"),
     }
 }

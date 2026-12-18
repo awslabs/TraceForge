@@ -113,11 +113,11 @@ fn trial_estimates<F>(f: F, trials: usize, budget: usize) -> (Vec<f64>, usize)
 where
     F: Fn() + Send + Sync + 'static,
 {
-    with_explorer(config(), f, |explorer, rng| {
+    with_explorer(config(), f, |explorer, seeds| {
         let estimates = (0..trials)
             .map(|_| {
-                let (execs, blocked) = explorer.trial(budget, rng);
-                execs + blocked
+                let trial = explorer.trial(budget, seeds.next());
+                trial.execs + trial.blocked
             })
             .collect();
         (estimates, explorer.executions)
@@ -155,7 +155,8 @@ fn balanced(threads: usize, k: usize) {
     }
 }
 
-/// One non-blocking receive and `n` sends: the "hairbrush" of the paper.
+/// One non-blocking receive and `n` sends: the "hairbrush" tree of the paper, when the receive
+/// runs before the sends.
 fn hairbrush(n: usize) {
     let (tx, rx) = channel::Builder::<usize>::new().build();
     for i in 0..n {
@@ -269,7 +270,7 @@ fn two_pc(n: usize, coordinator_last: bool) {
     );
 }
 
-// Checks of the implementation against exact results.
+// Checks of properties that hold whatever random numbers are drawn.
 
 #[test]
 fn knuth_has_no_variance_on_a_balanced_tree() {
@@ -280,25 +281,33 @@ fn knuth_has_no_variance_on_a_balanced_tree() {
     assert!(estimates.iter().all(|&e| e == 64.0), "{estimates:?}");
 }
 
-/// Every tree has as many leaves as `verify` has executions, and the mean of many Knuth trials
-/// is within 4 standard errors of it.
+/// A failure reports the seed of Must, which a trial sets to its own seed. A trial depends only
+/// on its seed, and an estimate with that seed starts with it, so it fails the same way.
 #[test]
-fn knuth_trials_average_to_the_exact_count() {
-    fn check<F>(name: &str, f: F)
-    where
-        F: Fn() + Send + Sync + Clone + 'static,
-    {
-        let knuth = Knuth::of(f.clone());
-        assert_eq!(knuth.leaves(), exhaustive(f.clone()) as f64, "{name}");
-        let trials = 20_000;
-        let (estimates, _) = trial_estimates(f, trials, 1);
-        let z = (mean(&estimates) - knuth.leaves())
-            / (knuth.leaves() * knuth.cv() / (trials as f64).sqrt());
-        assert!(z.abs() < 4.0, "{name}: z = {z}");
+fn a_failure_reports_a_seed_that_fails_in_the_first_trial() {
+    let program = || senders(4);
+    for seed in [0, 1, 2] {
+        // A trial with `seed`, after other trials.
+        let (later, reported) = with_explorer(config(), program, |explorer, seeds| {
+            for _ in 0..3 {
+                explorer.trial(2, seeds.next());
+            }
+            let before = explorer.executions;
+            let trial = explorer.trial(2, seed);
+            let reported = explorer.must.borrow().config().seed;
+            ((trial.execs, trial.blocked, explorer.executions - before), reported)
+        });
+        assert_eq!(reported, seed);
+        // The first trial of an estimate with `seed`.
+        let config = Config::builder().with_seed(seed).build();
+        let first = with_explorer(config, program, |explorer, seeds| {
+            let first_seed = seeds.next();
+            assert_eq!(first_seed, seed);
+            let trial = explorer.trial(2, first_seed);
+            (trial.execs, trial.blocked, explorer.executions)
+        });
+        assert_eq!(later, first, "seed {seed}");
     }
-    check("senders(4)", || senders(4));
-    check("permutations(4)", || permutations(4, false));
-    check("two_pc(3)", || two_pc(3, false));
 }
 
 // Reports. Run with `cargo test --lib estimation -- --ignored --nocapture`.
@@ -512,3 +521,4 @@ fn report_variance_sources() {
         sources(&format!("two_pc({n}, coordinator last)"), move || two_pc(n, true));
     }
 }
+

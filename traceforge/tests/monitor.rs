@@ -442,7 +442,7 @@ where
     if ver {
         traceforge::verify(config(), f);
     } else {
-        traceforge::estimate_execs_with_config(config(), f, 1000);
+        traceforge::estimate(config(), f, 10);
     }
 }
 
@@ -506,7 +506,8 @@ fn execution_deadlocks(ver: bool, action: Action) {
 // Then we have 12 total tests, with 4 monitor actions and 3 ways to finish an execution
 // (other than terminating it prematurely using assert or assume.)
 // We also double this because we need to test behavior when calling `verify` and when
-// calling `estimating_execs`
+// calling `estimate`. Every execution of these programs ends the same way, so whatever
+// executions the estimate samples, it behaves as `verify` does.
 
 #[test]
 #[serial]
@@ -601,7 +602,6 @@ fn verify_finishes_threads_and_monitor_returns_err() {
 
 #[test]
 #[serial]
-#[ignore] // TODO: test doesn't pass yet because error file is missing.
 fn estimate_finishes_threads_and_monitor_returns_err() {
     execution_finishes_threads_and_monitor_returns_err(false);
 }
@@ -682,7 +682,6 @@ fn verify_deadlocks_and_monitor_returns_err() {
 
 #[test]
 #[serial]
-#[ignore] // TODO: fix. Test not yet passing because error file is missing.
 fn estimate_deadlocks_and_monitor_returns_err() {
     execution_deadlocks_and_monitor_returns_err(false);
 }

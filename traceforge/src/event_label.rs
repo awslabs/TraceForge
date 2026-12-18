@@ -302,10 +302,6 @@ impl LabelEnum {
             }
         }
 
-        if let (LabelEnum::Block(_), LabelEnum::End(_)) = (self, other) {
-            return Ok(()); // This happens during estimation mode.
-        }
-
         let expected = self.get_action_descr();
         let actual = other.get_action_descr();
 

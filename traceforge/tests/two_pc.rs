@@ -177,12 +177,18 @@ fn scenario(num_ps: u32) {
     );
 }
 
+/// With an unlimited budget, the estimate explores the whole tree, so it is exact.
 #[test]
 fn two_pc_estimate() {
     let num_ps: u32 = 5;
-    let est = traceforge::estimate_execs(move || scenario(num_ps));
+    let est = traceforge::stochastic_estimate(
+        Config::builder().build(),
+        move || scenario(num_ps),
+        1,
+        usize::MAX,
+    );
     assert_eq!(
-        est as u32,
+        est.total().round() as u32,
         2_u32.pow(num_ps) * (1..=num_ps).product::<u32>()
     ); // 2^N * N!
 }

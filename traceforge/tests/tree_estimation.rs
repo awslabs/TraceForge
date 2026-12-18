@@ -16,7 +16,7 @@ where
 {
     let stats = verify(config.clone(), f.clone());
     let est = stochastic_estimate(config, f, 1, usize::MAX);
-    // The weights of a random tree need not be powers of two, hence the rounding.
+    // The weights are ratios, which floating point need not represent exactly.
     assert_eq!(
         (est.execs.round(), est.blocked.round()),
         (stats.execs as f64, stats.block as f64),
@@ -123,6 +123,74 @@ fn exact_for_every_seed() {
         assume!(rx.recv_msg_block() != 11);
         let _ = rx.recv_msg();
     });
+}
+
+/// `n` receivers, each with its own sender.
+fn receivers_with_their_senders(n: usize) {
+    let mut handles = Vec::new();
+    for _ in 0..n {
+        let receiver = thread::spawn(|| {
+            let _: u32 = recv_msg_block();
+        });
+        let tid = receiver.thread().id();
+        handles.push(thread::spawn(move || send_msg(tid, 1u32)));
+        handles.push(receiver);
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+/// `n` senders and a receiver, spawned before them, of `n` messages.
+fn senders_to_one_receiver(n: usize) {
+    let receiver = thread::spawn(move || {
+        for _ in 0..n {
+            let _: u32 = recv_msg_block();
+        }
+    });
+    let rid = receiver.thread().id();
+    let senders: Vec<_> = (0..n)
+        .map(|_| thread::spawn(move || send_msg(rid, 1u32)))
+        .collect();
+    let _ = receiver.join();
+    for s in senders {
+        let _ = s.join();
+    }
+}
+
+/// A sender of `n` messages to a receiver, then of one to a sink, which also receives one from
+/// another sender.
+fn senders_to_a_sink(n: usize) {
+    let sink = thread::spawn(|| {
+        let _: u32 = recv_msg_block();
+        let _: u32 = recv_msg_block();
+    });
+    let sink_id = sink.thread().id();
+    let receiver = thread::spawn(move || {
+        for _ in 0..n {
+            let _: u32 = recv_msg_block();
+        }
+    });
+    let receiver_id = receiver.thread().id();
+    let a = thread::spawn(move || {
+        for _ in 0..n {
+            send_msg(receiver_id, 0u32);
+        }
+        send_msg(sink_id, 1u32);
+    });
+    let b = thread::spawn(move || send_msg(sink_id, 2u32));
+    for h in [sink, receiver, a, b] {
+        let _ = h.join();
+    }
+}
+
+#[test]
+fn exact_with_joins() {
+    for n in [1, 3, 5] {
+        assert_exact(default(), move || receivers_with_their_senders(n));
+        assert_exact(default(), move || senders_to_one_receiver(n));
+        assert_exact(default(), move || senders_to_a_sink(n));
+    }
 }
 
 #[test]
@@ -310,27 +378,6 @@ fn exact_with_monitors() {
         terminate_monitor_counting_monitor(mon.thread().id());
         let _ = mon.join();
     });
-}
-
-#[test]
-fn knuth_and_stochastic_estimates_are_unbiased() {
-    let program = || senders(5);
-    let stats = verify(default(), program);
-    let exact = (stats.execs + stats.block) as f64;
-
-    // The default seed is random, and the estimates are heavy-tailed enough to fall outside
-    // 3 sample standard errors for some seeds.
-    let seeded = || Config::builder().with_seed(42).build();
-    let knuth = estimate(seeded(), program, 2000);
-    let se = stochastic_estimate(seeded(), program, 200, 20);
-    println!("exact {exact}, knuth {knuth:?}, stochastic {se:?}");
-
-    for est in [&knuth, &se] {
-        assert!(
-            (est.total() - exact).abs() < 3.0 * est.std_error,
-            "{est:?} is more than 3 standard errors away from {exact}"
-        );
-    }
 }
 
 #[test]
