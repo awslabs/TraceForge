@@ -302,10 +302,6 @@ impl LabelEnum {
             }
         }
 
-        if let (LabelEnum::Block(_), LabelEnum::End(_)) = (self, other) {
-            return Ok(()); // This happens during estimation mode.
-        }
-
         let expected = self.get_action_descr();
         let actual = other.get_action_descr();
 
@@ -1287,6 +1283,11 @@ impl Sample {
 
     pub(crate) fn current(&self) -> &serde_json::Value {
         &self.current
+    }
+
+    /// The number of values not explored yet.
+    pub(crate) fn remaining(&self) -> usize {
+        self.samples.len()
     }
 
     pub(crate) fn next(&mut self) -> bool {

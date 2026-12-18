@@ -11,7 +11,7 @@ use crate::telemetry::{Recorder, Telemetry};
 use crate::vector_clock::VectorClock;
 use crate::{event_label::*, ExecutionState, MonitorAcceptorFn, MonitorCreateFn};
 use crate::{replay as REPLAY, Val};
-use crate::{Config, ExplorationMode, SchedulePolicy, Stats};
+use crate::{Config, SchedulePolicy, Stats};
 use log::{debug, info, trace, warn};
 use rand::distr::Distribution;
 use rand::seq::IndexedRandom;
@@ -42,7 +42,6 @@ use std::io::Write;
 
 const EXECS: &str = "execs";
 const BLOCKED: &str = "blocked";
-const EXECS_EST: &str = "execs_est";
 
 macro_rules! cast {
     ($target: expr, $pat: path) => {{
@@ -164,15 +163,12 @@ pub(crate) struct Must {
 impl Must {
     pub(crate) fn new(conf: Config, replay_mode: bool) -> Self {
         let seed = conf.seed;
-        if conf.schedule_policy == SchedulePolicy::Arbitrary
-            || conf.mode == ExplorationMode::Estimation
-        {
+        if conf.schedule_policy == SchedulePolicy::Arbitrary {
             info!("Random schedule seed: {:?}", seed);
         }
         let telemetry = Telemetry::new(conf.keep_per_execution_coverage);
         let _ = telemetry.register_counter(&EXECS.to_owned());
         let _ = telemetry.register_counter(&BLOCKED.to_owned());
-        let _ = telemetry.register_histogram(&EXECS_EST.to_owned());
 
         Self {
             states: Vec::new(),
@@ -218,7 +214,6 @@ impl Must {
         self.telemetry = Telemetry::default();
         let _ = self.telemetry.register_counter(&EXECS.to_owned());
         let _ = self.telemetry.register_counter(&BLOCKED.to_owned());
-        let _ = self.telemetry.register_histogram(&EXECS_EST.to_owned());
         self.frozen_thread_index_map = None;
         self.thread_index_map.clear();
         self.next_thread_index.clear();
@@ -386,7 +381,6 @@ impl Must {
         self.telemetry = Telemetry::new(self.config.keep_per_execution_coverage);
         let _ = self.telemetry.register_counter(&EXECS.to_owned());
         let _ = self.telemetry.register_counter(&BLOCKED.to_owned());
-        let _ = self.telemetry.register_histogram(&EXECS_EST.to_owned());
         // Note: frozen_thread_index_map, thread_index_map, next_thread_index,
         // config, rng are intentionally NOT reset — they are either set
         // explicitly by the caller (frozen map) or persist across tasks.
@@ -699,7 +693,6 @@ impl Must {
         trace!("[must.rs] Adding the system send {}", pos);
 
         // Consider dropping the send message
-        // TODO: Estimation mode
 
         // TODO: Currently, we consider dropping the message at the time the send appears.
         // If there's no one to receive, we might be doing unnecessary work.
@@ -915,10 +908,6 @@ impl Must {
         let pos = self.add_to_graph(LabelEnum::CToss(ctlab));
         let stamp = self.current.graph.label(pos).stamp();
 
-        if self.config.mode == ExplorationMode::Estimation {
-            return self.pick_ctoss(pos);
-        }
-
         push_worklist(
             &mut self.current.rqueue,
             stamp,
@@ -991,10 +980,6 @@ impl Must {
         let pos = self.add_to_graph(LabelEnum::Choice(chlab));
         let stamp = self.current.graph.label(pos).stamp();
 
-        if self.config.mode == ExplorationMode::Estimation {
-            return self.pick_choice(pos);
-        }
-
         if has_more_choices {
             push_worklist(
                 &mut self.current.rqueue,
@@ -1040,15 +1025,11 @@ impl Must {
 
         assert!(max_samples > 0);
 
-        let mut it = self.rng.clone().sample_iter(distr);
-        let first = it.next().unwrap();
-        let rest = if max_samples == 1 {
-            vec![]
-        } else {
-            it.take(max_samples - 2)
-                .map(|val| serde_json::to_value(val).unwrap())
-                .collect::<Vec<serde_json::Value>>()
-        };
+        // Drawing from the rng itself, not a copy, so that every sample draws its own values.
+        let first = distr.sample(&mut self.rng);
+        let rest = (1..max_samples)
+            .map(|_| serde_json::to_value(distr.sample(&mut self.rng)).unwrap())
+            .collect::<Vec<serde_json::Value>>();
         let l = LabelEnum::Sample(Sample::new(
             pos,
             serde_json::to_value(first.clone()).unwrap(),
@@ -1313,15 +1294,6 @@ impl Must {
         }
     }
 
-    fn block_exec(&mut self, bt: BlockType) {
-        self.current.graph.thread_ids().iter().for_each(|&t| {
-            self.add_to_graph(LabelEnum::Block(Block::new(
-                self.current.graph.thread_last(t).unwrap().pos().next(),
-                bt.clone(),
-            )));
-        });
-    }
-
     fn stop(&mut self) {
         self.stop = true;
     }
@@ -1348,6 +1320,15 @@ impl Must {
     /// the ability to call into Must model code (the monitor on_stop) while
     /// not holding a reference to entire Must object.
     pub(crate) fn complete_execution(must: &Rc<RefCell<Must>>) -> bool {
+        if Must::finish_execution(must) {
+            return true; // no more executions.
+        }
+        !must.borrow_mut().try_revisit()
+    }
+
+    /// The part of `complete_execution` that ends the current execution
+    /// without moving to the next one. Returns true if exploration must stop.
+    pub(crate) fn finish_execution(must: &Rc<RefCell<Must>>) -> bool {
         let maybe_block = must.borrow_mut().check_blocked();
         let exceeded_max_executions = must.borrow_mut().record_ending_telemetry(&maybe_block);
 
@@ -1364,11 +1345,11 @@ impl Must {
         must.borrow_mut().call_telemetry_after(&condition);
 
         if exceeded_max_executions {
-            return true; // no more executions.
+            return true;
         }
 
         must.borrow_mut().unstop();
-        !must.borrow_mut().try_revisit()
+        false
     }
 
     fn record_ending_telemetry(&mut self, maybe_block: &Option<BlockType>) -> bool {
@@ -1571,56 +1552,27 @@ impl Must {
         // At this point, we have handled all the cases for nonblocking receive
         // so we know blocking == true
         if !blocking {
-            if !rfs.is_empty() {
-                if self.config.mode == ExplorationMode::Estimation {
-                    self.telemetry
-                        .histogram(EXECS_EST.to_owned(), (rfs.len() + 1) as f64);
-
-                    let idx = self.rng.random_range(0..=rfs.len());
-
-                    info!("| Choosing {} out of {}", idx, rfs.len());
-
-                    if idx < rfs.len() {
-                        self.current.graph.change_rf(pos, Some(rfs[idx]));
-                    } else {
-                        self.current.graph.change_rf(pos, None);
-                    }
-                    return self.current.graph.val_copy(pos);
-                } else {
-                    rfs.iter().for_each(|&rf| {
-                        push_worklist(
-                            &mut self.current.rqueue,
-                            self.current.graph.label(pos).stamp(),
-                            RevisitEnum::new_forward(pos, rf),
-                        );
-                    });
-                }
-            }
+            rfs.iter().for_each(|&rf| {
+                push_worklist(
+                    &mut self.current.rqueue,
+                    self.current.graph.label(pos).stamp(),
+                    RevisitEnum::new_forward(pos, rf),
+                );
+            });
             self.current.graph.change_rf(pos, None);
             return self.current.graph.val_copy(pos);
         }
 
         if !rfs.is_empty() {
-            if self.config.mode == ExplorationMode::Estimation {
-                self.telemetry
-                    .histogram(EXECS_EST.to_owned(), rfs.len() as f64);
-
-                let idx = self.rng.random_range(0..=(rfs.len() - 1));
-
-                info!("| Choosing {} out of {}", idx, rfs.len());
-
-                self.current.graph.change_rf(pos, Some(rfs[idx]));
-            } else {
-                debug!("Forward revisits at {}: {:?}", pos, rfs);
-                self.current.graph.change_rf(pos, Some(rfs[0]));
-                rfs.iter().skip(1).for_each(|&rf| {
-                    push_worklist(
-                        &mut self.current.rqueue,
-                        self.current.graph.label(pos).stamp(),
-                        RevisitEnum::new_forward(pos, rf),
-                    );
-                });
-            }
+            debug!("Forward revisits at {}: {:?}", pos, rfs);
+            self.current.graph.change_rf(pos, Some(rfs[0]));
+            rfs.iter().skip(1).for_each(|&rf| {
+                push_worklist(
+                    &mut self.current.rqueue,
+                    self.current.graph.label(pos).stamp(),
+                    RevisitEnum::new_forward(pos, rf),
+                );
+            });
             self.current.graph.val_copy(pos)
         } else {
             // Overwrites RecvMsg
@@ -1821,25 +1773,6 @@ impl Must {
                     }
                 }
             }
-        }
-
-        // Estimation mode currently samples backward revisits for plain receives only
-        if self.config.mode == ExplorationMode::Estimation {
-            let recv_revs: Vec<Event> = revs
-                .iter()
-                .filter_map(|item| {
-                    let RevisitEnum::BackwardRevisit(r) = item else {
-                        return None;
-                    };
-                    match &r.rev {
-                        RevisitPlacement::Default(send) if *send == pos => Some(r.pos),
-                        _ => None, // TODO: support inbox in estimation mode.
-                    }
-                })
-                .collect();
-
-            self.pick_revisit(recv_revs, pos);
-            return;
         }
 
         for rev in revs {
@@ -2178,8 +2111,9 @@ impl Must {
             }
             LabelEnum::Sample(sample) => {
                 let more = sample.next();
-                if more {
-                    // we have not reached the end yet, so set another revisit
+                debug_assert!(more, "a sample revisit with no values left");
+                if sample.remaining() > 0 {
+                    // Values are left after this one, so set another revisit.
                     push_worklist(
                         &mut self.current.rqueue,
                         stamp,
@@ -2282,55 +2216,9 @@ impl Must {
         true
     }
 
-    fn pick_ctoss(&mut self, pos: Event) -> bool {
-        self.telemetry.histogram(EXECS_EST.to_owned(), 2.0);
-
-        let toss = rand::rng().random_range(0..=1) == 0;
-        cast!(self.current.graph.label_mut(pos), LabelEnum::CToss).set_result(toss);
-        toss
-    }
-
-    fn pick_choice(&mut self, pos: Event) -> usize {
-        let choice = cast!(self.current.graph.label_mut(pos), LabelEnum::Choice);
-        let range = choice.range();
-        let start = *range.start();
-        let end = *range.end();
-        let rand_value = rand::rng().random_range(start..=end);
-        choice.set_result(rand_value);
-
-        self.telemetry
-            .histogram(EXECS_EST.to_owned(), (end - start + 1) as f64);
-        rand_value
-    }
-
     /// Change an rf according to the revisit
     fn change_rf(&mut self, rev: &Revisit) {
         self.current.graph.change_rf_placement(rev.pos, &rev.rev);
-    }
-
-    fn pick_revisit(&mut self, revs: Vec<Event>, pos: Event) {
-        self.telemetry
-            .histogram(EXECS_EST.to_owned(), (revs.len() + 1) as f64);
-
-        let idx = rand::rng().random_range(0..=revs.len());
-        if idx < revs.len() {
-            push_worklist(
-                &mut self.current.rqueue,
-                self.current.graph.label(pos).stamp(),
-                RevisitEnum::new_backward(revs[idx], pos),
-            );
-            // Note: this code adds a Block with BlockType::Assume to the current execution.
-            // This makes it seem like the Must model had "assume(false)" when in fact it does not.
-            // This behavior only happens during Must `estimate` mode, where a random number is used
-            // to pick some other revisit to execute instead of the current execution to simulate
-            // the case that one of the other random revisits was chosen instead.
-
-            // Using `BlockType::Assume` is an implementation detail which can leak out to the customer
-            // in a couple ways--if they print out the execution graph they can see it, and if they
-            // use a monitor, the monitor's EndCondition will be EndCondition::AssumeFailed.
-            self.block_exec(BlockType::Assume); // Block this and revisit something else.
-            self.stop();
-        }
     }
 
     fn try_pop_state(&mut self) -> bool {
@@ -2366,12 +2254,6 @@ impl Must {
             coverage: self.telemetry.coverage.export_aggregate().into(),
             max_graph_events: self.max_graph_events,
         }
-    }
-
-    pub(crate) fn execs_est(&self) -> f64 {
-        self.telemetry
-            .read_histogram(EXECS_EST.into())
-            .unwrap_or(0.0)
     }
 
     pub(crate) fn config(&self) -> &Config {
@@ -2826,6 +2708,21 @@ mod tests {
         assert_eq!(must.gen_choice(&(5..=9)), 5);
         assert!(!must.gen_bool());
         assert!(must.rng == before, "a choice drew from the rng under LTR");
+    }
+
+    /// `sample` draws from the rng of Must, not from a copy of it, so that each call draws its
+    /// own values. Under LTR, nothing else draws from it.
+    #[test]
+    fn samples_draw_from_the_rng() {
+        let must = Rc::new(RefCell::new(Must::new(Config::builder().build(), false)));
+        let before = must.borrow().rng.clone();
+        crate::explore(
+            &must,
+            &std::sync::Arc::new(|| {
+                let _: u32 = crate::sample(rand::distr::Uniform::new(0, 10).unwrap(), 1);
+            }),
+        );
+        assert!(must.borrow().rng != before, "sample did not draw from the rng");
     }
 
     fn setup_must_for_replay() -> Must {

@@ -23,14 +23,6 @@ impl RevisitEnum {
         })
     }
 
-    /// backward revisit of recv by send
-    pub(crate) fn new_backward(recv: Event, send: Event) -> Self {
-        RevisitEnum::BackwardRevisit(Revisit {
-            pos: recv,
-            rev: RevisitPlacement::Default(send),
-        })
-    }
-
     /// Forward revisit for an inbox event, replacing its chosen send set.
     pub(crate) fn new_forward_inbox(pos: Event, placements: Vec<Event>) -> Self {
         RevisitEnum::ForwardRevisit(Revisit {
