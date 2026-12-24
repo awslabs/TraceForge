@@ -1160,14 +1160,11 @@ impl ExecutionGraph {
             if v.get(t.tid).is_some() {
                 true
             } else {
-                // if let Some(id) = t.task_id {
-                //     tasks.remove(&id);
-                // }
-                // else {
-                //     debug!("[cut_to_view] removing thread {} task_id={:?} num_labels={}", t.tid, t.task_id, t.labels.len());
-                // }
                 debug!("[cut_to_view] removing thread {} task_id={:?} num_labels={}", t.tid, t.task_id, t.labels.len());
-                tasks.remove(&t.task_id.unwrap());
+                // During replay, this thread's spawn may not have run yet.
+                if let Some(id) = t.task_id {
+                    tasks.remove(&id);
+                }
                 false
             }
         });
