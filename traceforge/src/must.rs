@@ -1136,6 +1136,7 @@ impl Must {
     }
 
     #[cfg(feature = "symbolic")]
+    #[allow(dead_code)]
     fn symbolic_solver_for_graph(&self, g: &ExecutionGraph) -> SymbolicSolver {
         let mut solver = SymbolicSolver::new();
 
@@ -1162,6 +1163,7 @@ impl Must {
 
     // TODO: This code is never run. Change it in the future.
     #[cfg(feature = "symbolic")]
+    #[allow(dead_code)]
     fn symbolic_backward_revisit_is_sat(&self, rev: &Revisit) -> bool {
         if !self.config.symbolic {
             return true;
@@ -1174,25 +1176,44 @@ impl Must {
         self.symbolic_solver_for_graph(&g).is_sat()
     }
 
+    /// Whether the constraint evaluation `c`, which the revisit `rev` would
+    /// delete, has its maximal outcome. That is the outcome "taken" if the
+    /// constraint is satisfiable together with the outcomes evaluated before
+    /// `c`, and "not taken" otherwise; the recorded outcome is compared to it.
+    ///
+    /// "Before `c`" means every constraint evaluation of the current graph that
+    /// was added before `c`, whether or not the revisit deletes it, and every
+    /// one in the causal prefix of the revisiting send(s). The outcomes that
+    /// survive the revisit are not enough: an outcome that the revisit also
+    /// deletes can be what forces `c`.
     #[cfg(feature = "symbolic")]
     fn is_maximal_constraint(&self, c: &ConstraintEval, rev: &Revisit) -> bool {
-        let view = self.current.graph.revisit_view(rev);
-        let mut g = self.current.graph.copy_to_view(&view);
-        g.change_rf_placement(rev.pos, &rev.rev);
+        let g = &self.current.graph;
 
-        let solver = self.symbolic_solver_for_graph(&g);
-
-        let true_sat = solver.sat_with(c.expr());
-        if true_sat {
-            return c.branch_taken();
+        let mut prefix = VectorClock::new();
+        match &rev.rev {
+            RevisitPlacement::Default(s) => prefix.update(g.send_label(*s).unwrap().porf()),
+            RevisitPlacement::Inbox(sends) => {
+                for &s in sends {
+                    prefix.update(g.send_label(s).unwrap().porf());
+                }
+            }
         }
 
-        let false_sat = solver.sat_with_not(c.expr());
-        if false_sat {
-            return !c.branch_taken();
+        let mut solver = SymbolicSolver::new();
+        for lab in g.threads.iter().flat_map(|t| t.labels.iter()) {
+            if let LabelEnum::ConstraintEval(e) = lab {
+                if e.pos() != c.pos() && (e.stamp() < c.stamp() || prefix.contains(e.pos())) {
+                    if e.branch_taken() {
+                        solver.assert(e.expr());
+                    } else {
+                        solver.assert_not(e.expr());
+                    }
+                }
+            }
         }
 
-        false
+        c.branch_taken() == solver.sat_with(c.expr())
     }
 
     // this checks if the current graph is consistent

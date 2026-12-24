@@ -56,3 +56,7 @@ required-features = ["symbolic"]
 [[test]]
 name = "symbolic"
 required-features = ["symbolic"]
+
+[[test]]
+name = "symbolic_revisit"
+required-features = ["symbolic"]
