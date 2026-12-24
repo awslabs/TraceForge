@@ -59,3 +59,50 @@ fn a_revisit_past_a_forced_constraint_is_explored() {
     // The failing execution is counted as blocked.
     assert_eq!((stats.execs, stats.block), (5, 1));
 }
+
+/// Two threads evaluate the complementary constraints `x > 0` and `x <= 0`, so
+/// exactly one of them holds. The second then sends the message that revisits
+/// the receive of `r`. Its own outcome survives the revisit, the first
+/// thread's is evaluated again, and the two must still not contradict.
+#[test]
+fn constraints_kept_by_a_revisit_bind_the_other_threads() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_in = seen.clone();
+    let stats = verify(config(), move || {
+        let receiver = thread::spawn(|| -> u32 { recv_tagged_msg_block(|_, t| t == Some(1)) });
+        let receiver_id = receiver.thread().id();
+        let positive = thread::spawn(|| {
+            let x: symbolic::SymExpr = recv_tagged_msg_block(|_, t| t == Some(2));
+            symbolic::eval(x.gt(symbolic::int_val(0)))
+        });
+        let non_positive = thread::spawn(move || {
+            let x: symbolic::SymExpr = recv_tagged_msg_block(|_, t| t == Some(2));
+            let holds = symbolic::eval(x.le(symbolic::int_val(0)));
+            send_tagged_msg(receiver_id, 1, 1u32);
+            holds
+        });
+        send_tagged_msg(receiver_id, 1, 0u32);
+        let x = symbolic::fresh_int();
+        send_tagged_msg(positive.thread().id(), 2, x.clone());
+        send_tagged_msg(non_positive.thread().id(), 2, x);
+        let out = (
+            receiver.join().unwrap(),
+            positive.join().unwrap(),
+            non_positive.join().unwrap(),
+        );
+        seen_in.lock().unwrap().push(out);
+    });
+
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            (0, false, true),
+            (0, true, false),
+            (1, false, true),
+            (1, true, false),
+        ]
+    );
+    assert_eq!((stats.execs, stats.block), (4, 0));
+}

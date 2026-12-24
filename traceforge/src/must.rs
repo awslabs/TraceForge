@@ -270,9 +270,34 @@ impl Must {
 
     pub(crate) fn begin_execution(must: &Rc<RefCell<Must>>) {
         let mut must = must.borrow_mut();
-        #[cfg(feature = "symbolic")]
-        must.symbolic_solver.reset();
         must.current.graph.initialize_for_execution();
+        // Start the path solver with every constraint outcome already in the
+        // graph, i.e. of all the events this execution will replay. Asserting
+        // them only as they replay is too late: another thread may evaluate a
+        // new constraint first and pick an outcome that contradicts them.
+        // Replay asserts them again, which changes nothing.
+        #[cfg(feature = "symbolic")]
+        {
+            must.symbolic_solver.reset();
+            let outcomes: Vec<(crate::symbolic::SymExpr, bool)> = must
+                .current
+                .graph
+                .threads
+                .iter()
+                .flat_map(|t| t.labels.iter())
+                .filter_map(|lab| match lab {
+                    LabelEnum::ConstraintEval(c) => Some((c.expr().clone(), c.branch_taken())),
+                    _ => None,
+                })
+                .collect();
+            for (expr, taken) in outcomes {
+                if taken {
+                    must.symbolic_solver.assert(&expr);
+                } else {
+                    must.symbolic_solver.assert_not(&expr);
+                }
+            }
+        }
         must.telemetry.coverage.new_eid();
 
         // Reset per-execution state for named choices
